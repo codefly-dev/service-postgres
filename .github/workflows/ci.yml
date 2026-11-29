@@ -27,6 +27,12 @@ jobs:
     permissions:
       contents: read
     uses: codefly-dev/core/.github/workflows/go-service-ci.yml@18555ee1d782b6b37957d16c0a9195f7cd6f44ed
+    with:
+      # The shared workflow's test job runs the whole suite on its own runner,
+      # and the bootstrap image build test verifies linux/arm64 there too. It
+      # has no emulation step, so register binfmt before the tests — the same
+      # thing docker/setup-qemu-action does for the unit job below.
+      setup-run: docker run --privileged --rm tonistiigi/binfmt --install arm64
 
   # Bootstrap parity and fixture tests pull the locked digest. A relock
   # first publishes and verifies that digest in the image job.

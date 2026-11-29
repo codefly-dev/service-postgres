@@ -32,6 +32,7 @@ type workflowJob struct {
 	TimeoutMinutes int               `yaml:"timeout-minutes"`
 	Steps          []workflowStep    `yaml:"steps"`
 	Uses           string            `yaml:"uses"`
+	With           map[string]any    `yaml:"with"`
 }
 
 // workflowNeeds is a job's `needs`, which Actions accepts as one name or a list.
@@ -109,6 +110,8 @@ func TestCIWorkflowValidatesLockedImageForEveryPullRequest(t *testing.T) {
 	// The arm64 case of the bootstrap image build test needs the emulator in
 	// the job that runs it.
 	findWorkflowAction(t, workflow.Jobs["unit"], "docker/setup-qemu-action")
+	// The shared workflow's test job runs the same test on a runner of its own.
+	require.Contains(t, workflow.Jobs["ci"].With["setup-run"], "tonistiigi/binfmt --install arm64")
 	library := findWorkflowStep(t, workflow.Jobs["runtime-library"], "Qualify standalone runtime library")
 	require.Empty(t, library.If)
 	require.Empty(t, workflow.Jobs["runtime-library"].If)
