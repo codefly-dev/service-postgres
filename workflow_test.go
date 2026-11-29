@@ -147,7 +147,9 @@ func TestCIWorkflowValidatesLockedImageForEveryPullRequest(t *testing.T) {
 	tagIndex, tag := findWorkflowStepAt(t, tagJob, "Tag verified runtime image")
 	require.Less(t, candidateIndex, verifyCandidateIndex)
 	require.Less(t, verifyCandidateIndex, publishedIndex)
-	require.Less(t, publishedIndex, lifecycleIndex)
+	unitIndex, _ := findWorkflowStepAt(t, imageJob, "Run unit tests")
+	require.Less(t, publishedIndex, unitIndex, "bootstrap and fixture tests pull the locked runtime digest")
+	require.Less(t, unitIndex, lifecycleIndex)
 	require.Less(t, lifecycleIndex, scanIndex)
 	// Producing image evidence pulls every platform from the registry, so it
 	// must not stand between the verified digest and the tag move: a transient

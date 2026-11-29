@@ -287,6 +287,11 @@ jobs:
           ' <<< "$manifest"
           docker --config "$anonymous_docker_config" pull "$RUNTIME_IMAGE"
 
+      # Bootstrap parity and fixture tests run the locked digest on Docker.
+      # A relock makes it available to a clean runner at the pull above.
+      - name: Run unit tests
+        run: go test ./... -skip '^(TestCreateToRunDocker|TestDestroyLoadedDockerContainer|TestDirtyMigrationFailsClosed|TestLifecycleContractDocker|TestMigrationLockBudgetExpiresWhilePeerHoldsTheLock|TestMigrationStatementBudgetExpiresAndPreservesTheLedger)$' -timeout 20m
+
       - name: Run runtime lifecycle tests
         run: go test . -run '^(TestLifecycleContractDocker|TestDestroyLoadedDockerContainer)$' -count=1
 
