@@ -59,5 +59,16 @@ class NestedTransactionError(Exception):
     ``WriteTx`` instead."""
 
 
+class TransactionAbortedError(Exception):
+    """The callback returned normally after a statement had failed, without
+    undoing it in a savepoint. The database rolled the transaction back, and
+    nothing it wrote was kept."""
+
+
+class TransactionClosedError(Exception):
+    """A ReadTx or WriteTx was used after its callback returned. Its connection
+    is back in the pool and may already serve another caller."""
+
+
 class TransactionControlError(Exception):
     """A statement would end the scoped transaction or change its role."""

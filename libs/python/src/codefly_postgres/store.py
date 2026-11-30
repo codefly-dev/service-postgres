@@ -17,12 +17,14 @@ import contextlib
 import contextvars
 import inspect
 import json
+import re
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any, Protocol, TypeVar
 
 import psycopg
+import psycopg.sql
 from psycopg.conninfo import conninfo_to_dict
 from psycopg_pool import AsyncConnectionPool
 
@@ -32,6 +34,8 @@ from .errors import (
     NestedTransactionError,
     NoBindingError,
     ReadOnlyError,
+    TransactionAbortedError,
+    TransactionClosedError,
     UnauthenticatedError,
     UnauthorizedError,
 )
@@ -115,18 +119,29 @@ class ReadTx:
         self._connection = connection
         self._partition_setting = partition_setting
         self._savepoints = 0
+        self._closed = False
 
-    async def query(self, sql: str, params: Any = None, *, row_factory: Any = None):
+    def _open_connection(self) -> Any:
+        if self._closed:
+            raise TransactionClosedError("this transaction has ended; its connection is back in the pool")
+        return self._connection
+
+    async def query(self, sql: Any, params: Any = None, *, row_factory: Any = None):
         """Send one statement and return its cursor (``fetchall``, ``fetchone``,
-        ``rowcount``)."""
+        ``rowcount``). sql is a string or a ``psycopg.sql`` composition."""
+        connection = self._open_connection()
+        if isinstance(sql, psycopg.sql.Composable):
+            sql = sql.as_string(connection)
+        elif isinstance(sql, bytes):
+            sql = sql.decode()
         check_statement(sql)
-        cursor = self._connection.cursor(row_factory=row_factory) if row_factory else self._connection.cursor()
+        cursor = connection.cursor(row_factory=row_factory) if row_factory else connection.cursor()
         return await cursor.execute(sql, params)
 
     def pipeline(self):
         """Send the statements issued inside ``async with tx.pipeline():`` in
         one round trip. Their cursors are readable once the block exits."""
-        return self._connection.pipeline()
+        return self._open_connection().pipeline()
 
 
 class WriteTx(ReadTx):
@@ -142,18 +157,19 @@ class WriteTx(ReadTx):
         undone, the transaction stays usable with the same role and settings,
         and the exception propagates for the caller to handle. Savepoints
         nest."""
+        connection = self._open_connection()
         self._savepoints += 1
         # The name is this package's own nesting depth: nothing of the caller's.
         name = f"codefly_savepoint_{self._savepoints}"
         try:
-            await self._connection.execute(f"SAVEPOINT {name}")
+            await connection.execute(f"SAVEPOINT {name}")
             try:
                 yield
             except BaseException:
-                await self._connection.execute(f"ROLLBACK TO SAVEPOINT {name}")
-                await self._connection.execute(f"RELEASE SAVEPOINT {name}")
+                await connection.execute(f"ROLLBACK TO SAVEPOINT {name}")
+                await connection.execute(f"RELEASE SAVEPOINT {name}")
                 raise
-            await self._connection.execute(f"RELEASE SAVEPOINT {name}")
+            await connection.execute(f"RELEASE SAVEPOINT {name}")
         finally:
             self._savepoints -= 1
 
@@ -164,7 +180,7 @@ class WriteTx(ReadTx):
         namespace = namespace.strip()
         if not namespace:
             raise ValueError("a scoped advisory lock requires a namespace")
-        await self._connection.execute(
+        await self._open_connection().execute(
             "SELECT pg_advisory_xact_lock(hashtextextended(jsonb_build_array("
             "NULLIF(current_setting(%s, true), ''), %s::text, %s::jsonb)::text, 0))",
             (self._partition_setting, namespace, json.dumps(list(components)) if components else "null"),
@@ -180,7 +196,7 @@ class _Plan:
     settings: tuple[Any, ...]
 
 
-@dataclass
+@dataclass(frozen=True)
 class Capability:
     """An opaque Binding for work that has no call to derive one from: a job
     replaying the Binding its admission recorded. One Store never honours
@@ -200,7 +216,17 @@ class Capability:
 
 
 _capability: contextvars.ContextVar[Capability | None] = contextvars.ContextVar("codefly_postgres_capability", default=None)
-_open: contextvars.ContextVar[tuple["Store", ...]] = contextvars.ContextVar("codefly_postgres_open", default=())
+
+
+@dataclass(eq=False)
+class _OpenTransaction:
+    store: "Store"
+    # Set when the callback returns: a task it started and that outlives it
+    # copied the context, and no longer runs inside an open transaction.
+    ended: bool = False
+
+
+_open: contextvars.ContextVar[tuple[_OpenTransaction, ...]] = contextvars.ContextVar("codefly_postgres_open", default=())
 
 
 class Store:
@@ -295,7 +321,7 @@ class Store:
     async def _bind(self) -> Binding:
         capability = _capability.get()
         if capability is not None and capability._store is self:
-            return capability._binding
+            return normalize_binding(capability._binding)
         try:
             binding = self._binder()
             if inspect.isawaitable(binding):
@@ -338,7 +364,7 @@ class Store:
     async def _run(self, plan: _Plan, fn: Callable[[Any], Awaitable[T]], tx_type: type) -> T:
         if not callable(fn):
             raise ValueError("a transaction callback is required")
-        nested = self in _open.get()
+        nested = any(entry.store is self and not entry.ended for entry in _open.get())
         if nested and self._reject_nested:
             raise NestedTransactionError(
                 "a transaction of this store is already open on this call; pass its ReadTx or WriteTx instead of opening another"
@@ -372,10 +398,15 @@ class Store:
                 await _install_binding(connection, plan.settings)
                 result.bind = time.monotonic() - mark
                 mark = time.monotonic()
-                token = _open.set(_open.get() + (self,))
+                entry = _OpenTransaction(self)
+                token = _open.set(_open.get() + (entry,))
+                tx = tx_type(connection, self._settings.partition)
                 try:
-                    value = await fn(tx_type(connection, self._settings.partition))
+                    value = await fn(tx)
                 finally:
+                    # The handle dies with the callback: a task that kept it
+                    # must not reach a connection that now serves someone else.
+                    tx._closed = entry.ended = True
                     _open.reset(token)
                     result.work = time.monotonic() - mark
             except BaseException as err:
@@ -384,7 +415,7 @@ class Store:
                 raise
             mark = time.monotonic()
             try:
-                await connection.execute("COMMIT")
+                committed = await connection.execute("COMMIT")
             except BaseException:
                 # The commit did not come back: whether it happened is unknown,
                 # and this connection is not reused to find out.
@@ -392,6 +423,12 @@ class Store:
                 raise
             finally:
                 result.commit = time.monotonic() - mark
+            # In a transaction a failed statement aborted, COMMIT is answered
+            # with ROLLBACK and no error.
+            if committed.statusmessage != "COMMIT":
+                raise TransactionAbortedError(
+                    "a statement failed and the callback returned normally: the transaction was rolled back"
+                )
             result.committed = True
             return value
 
@@ -425,7 +462,9 @@ async def _rollback(connection: Any) -> BaseException | None:
     except BaseException as err:
         with contextlib.suppress(BaseException):
             await asyncio.wait_for(asyncio.shield(connection.close()), ROLLBACK_TIMEOUT)
-        return None if isinstance(err, asyncio.CancelledError) else err
+        if isinstance(err, asyncio.CancelledError):
+            raise  # a cancellation that arrives during the rollback is still one
+        return err
 
 
 async def _send_rollback(connection: Any) -> None:
@@ -464,11 +503,12 @@ async def open_store(
     logins = []
     for connection in (read_only_connection, read_write_connection):
         parsed = conninfo_to_dict(connection)
-        if "role" in str(parsed.get("options", "")).lower():
+        if re.search(r"(?:^|\s)(?:-c\s*|--)role\s*=", str(parsed.get("options", "")), re.IGNORECASE):
             raise ValueError("a Postgres store connection must not select a startup role")
         logins.append(parsed.get("user"))
-    if not logins[0] or logins[0] == logins[1]:
-        raise ValueError("the read-only and the read-write connection must name two different logins")
+    # Each must name its login: one left to PGUSER could be the other's.
+    if not logins[0] or not logins[1] or logins[0] == logins[1]:
+        raise ValueError("the read-only and the read-write connection must each name a login, and two different ones")
     pools = [
         AsyncConnectionPool(connection, min_size=min_size, max_size=max_size, kwargs={"autocommit": True}, open=False)
         for connection in (read_only_connection, read_write_connection)

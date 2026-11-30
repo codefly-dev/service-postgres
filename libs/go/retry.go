@@ -63,7 +63,7 @@ func RetryResult[T any](ctx context.Context, policy RetryPolicy, op func(context
 		ceiling = 10 * time.Millisecond
 	}
 	if limit == 0 {
-		limit = time.Second
+		limit = max(time.Second, ceiling)
 	}
 	for attempt := 1; ; attempt++ {
 		value, err := op(context.WithValue(ctx, retryAttemptKey{}, attempt))

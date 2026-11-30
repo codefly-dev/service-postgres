@@ -2,7 +2,10 @@
 privilege of their own."""
 
 import asyncio
+import contextlib
 
+import psycopg
+import psycopg.sql
 import pytest
 
 from codefly_postgres import (
@@ -14,6 +17,7 @@ from codefly_postgres import (
     ReadOnlyError,
     RetryPolicy,
     Roles,
+    TransactionAbortedError,
     TransactionControlError,
     is_insufficient_privilege,
     is_serialization_failure,
@@ -101,6 +105,16 @@ async def test_the_binding_ends_with_its_transaction_on_a_shared_connection(sand
     store, close = await open_store(sandbox.read_only, sandbox.read_write, lambda: current[0], sandbox.roles, max_size=1)
     try:
         assert await store.read(bodies) == "a-private,b-private,b-shared"
+        # Between calls the one pooled connection is the bare login again, with
+        # every setting empty: nothing of the last caller is left on it.
+        async with store._reader.connection() as raw:
+            cursor = await raw.execute(
+                "SELECT concat_ws('|', current_user, current_setting('codefly.current_tenant_id', true),"
+                " current_setting('codefly.current_principal', true), current_setting('codefly.current_scopes', true))"
+            )
+            assert (await cursor.fetchone())[0] == f"{sandbox.prefix}_ro|||"
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                await raw.execute("SELECT * FROM item")
         current[0] = callers[1]  # the next call, on the same pooled connection
         assert await store.read(bodies) == "a-private,b-shared"
     finally:
@@ -187,6 +201,23 @@ async def test_transaction_control_and_nesting_are_refused_and_the_transaction_s
         with pytest.raises(Exception) as duplicate:
             await store.write(lambda tx: tx.execute(INSERT, ("s1", "human:a", "kept")))
         assert is_unique_violation(duplicate.value) and is_unique_violation(duplicate.value, "item_body_key")
+
+        # A callback that swallows a failed statement did not commit anything.
+        async def swallowing(tx):
+            await tx.execute(INSERT, ("s1", "human:a", "lost"))
+            with contextlib.suppress(psycopg.errors.UniqueViolation):
+                await tx.execute(INSERT, ("s1", "human:a", "kept"))
+            return "looked fine"
+
+        with pytest.raises(TransactionAbortedError):
+            await store.write(swallowing)
+        # Two statements in one string are both read; a composed query is too.
+        with pytest.raises(TransactionControlError):
+            await store.write(lambda tx: tx.execute("UPDATE item SET body = body; COMMIT"))
+        composed = psycopg.sql.SQL("SELECT count(*) FROM {}").format(psycopg.sql.Identifier("item"))
+        cursor_row = await store.read(lambda tx: tx.query(composed))
+        assert cursor_row.rowcount == 1
+        assert await store.read(bodies) == "a-private,b-shared,kept"
     finally:
         await close()
 

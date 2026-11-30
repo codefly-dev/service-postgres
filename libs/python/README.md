@@ -76,7 +76,13 @@ and implicit read-write access (a new library has no old callers to keep), and
   that gave up still returns a usable connection to the pool.
 - **`COMMIT`, `ROLLBACK`, `BEGIN`, `SAVEPOINT`, `SET ROLE`, `RESET ROLE` and the
   like are `TransactionControlError`, not sent.** That catches the mistake by
-  the statement's leading keywords; it is not a sandbox.
+  the leading keywords of each statement in the string; it is not a sandbox.
+- **A callback that swallows a failed statement did not commit.** Postgres has
+  aborted the transaction; `store.write` raises `TransactionAbortedError`
+  instead of returning. Use `tx.savepoint()` for a step that may fail.
+- **A `tx` dies with its callback.** Used afterwards, by a task that kept it,
+  it raises `TransactionClosedError`: its connection may already serve another
+  caller.
 - **A transaction opened inside a callback is a second transaction**, on
   another connection, that commits on its own. Pass the open `tx` instead;
   `reject_nested=True` makes the mistake `NestedTransactionError`.

@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -553,12 +554,15 @@ type openTransactionKey struct{}
 type openTransaction struct {
 	owner any
 	outer *openTransaction
+	// ended is set when the callback returns: a context kept past it, by a
+	// goroutine or an after-commit hook, no longer carries an open transaction.
+	ended atomic.Bool
 }
 
 func nestedIn(ctx context.Context, owner any) bool {
 	open, _ := ctx.Value(openTransactionKey{}).(*openTransaction)
 	for ; open != nil; open = open.outer {
-		if open.owner == owner {
+		if open.owner == owner && !open.ended.Load() {
 			return true
 		}
 	}
@@ -633,7 +637,10 @@ func executeTransaction(
 	result.Bind = time.Since(mark)
 	if err == nil {
 		mark = time.Now()
-		err = callback(context.WithValue(ctx, openTransactionKey{}, open), tx)
+		err = func() error {
+			defer open.ended.Store(true)
+			return callback(context.WithValue(ctx, openTransactionKey{}, open), tx)
+		}()
 		result.Work = time.Since(mark)
 	}
 	if err != nil {

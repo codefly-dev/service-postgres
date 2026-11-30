@@ -1,10 +1,10 @@
 """Refuse, before it is sent, a statement that would end the scoped transaction
 or change its role.
 
-It catches the mistake, by the statement's leading keywords. It is not a
-sandbox: ``set_config``, a quoted ``"role"``, a second statement after a ``;``
-or a function that does any of this is not seen, and what such SQL can reach is
-fenced by the login's role memberships alone.
+It catches the mistake, by the leading keywords of each statement in the
+string. It is not a sandbox: ``set_config``, a quoted ``"role"`` or a function
+that does any of this is not seen, and what such SQL can reach is fenced by the
+login's role memberships alone.
 """
 
 from .errors import TransactionControlError
@@ -14,6 +14,59 @@ _SPACE = " \t\r\n\f\v;"
 
 
 def check_statement(sql: str) -> None:
+    for start in _statement_starts(sql):
+        _check_leading_keywords(sql[start:])
+
+
+def _statement_starts(sql: str) -> list[int]:
+    """Where each statement of a string begins: its start, and after every
+    semicolon that is not inside a string constant, a quoted identifier, a
+    dollar-quoted body or a comment."""
+    starts = [0]
+    position = 0
+    while position < len(sql):
+        character = sql[position]
+        if character == ";":
+            position += 1
+            starts.append(position)
+        elif character in "'\"":
+            # E'...' is the one constant in which a backslash escapes a quote.
+            escapes = character == "'" and position > 0 and sql[position - 1] in "Ee"
+            position += 1
+            while position < len(sql):
+                if escapes and sql[position] == "\\":
+                    position += 1
+                elif sql[position] == character:
+                    if sql.startswith(character, position + 1):
+                        position += 1  # a doubled quote is the quote itself
+                    else:
+                        break
+                position += 1
+            position += 1
+        elif character == "$" and (position == 0 or not _is_word(sql[position - 1])):
+            end = position + 1
+            while end < len(sql) and _is_word(sql[end]) and sql[end] not in "$.":
+                end += 1
+            if end >= len(sql) or sql[end] != "$":
+                position += 1  # a parameter such as $1, not a dollar quote
+                continue
+            tag = sql[position : end + 1]
+            closing = sql.find(tag, end + 1)
+            position = len(sql) if closing < 0 else closing + len(tag)
+        elif sql.startswith(("--", "/*"), position):
+            position = max(_skip_space_and_comments(sql, position), position + 2)
+        else:
+            position += 1
+    return starts
+
+
+def _is_word(character: str) -> bool:
+    # Wider than a keyword's letters on purpose: role2, role.x and role$x are
+    # names of their own, not the keyword ROLE.
+    return character in "_.$" or (character.isascii() and character.isalnum())
+
+
+def _check_leading_keywords(sql: str) -> None:
     words = _leading_keywords(sql, 4)
     refused = False
     if words[0] in _ALWAYS:
@@ -40,7 +93,7 @@ def _leading_keywords(sql: str, count: int) -> list[str]:
     for index in range(count):
         position = _skip_space_and_comments(sql, position)
         start = position
-        while position < len(sql) and (sql[position] == "_" or (sql[position].isascii() and sql[position].isalpha())):
+        while position < len(sql) and _is_word(sql[position]):
             position += 1
         if position == start:
             break

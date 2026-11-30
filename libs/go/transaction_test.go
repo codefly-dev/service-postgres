@@ -94,9 +94,17 @@ func TestNestedTransactionsAreRefusedOnlyWhenAskedAndOnlyOnTheSameBoundary(t *te
 	if !errors.Is(err, ErrNestedTransaction) {
 		t.Fatalf("nested write: %v, want ErrNestedTransaction", err)
 	}
-	// The guard is the context's: after the callback the store is free again.
+	// The guard is the context's: after the callback the store is free again,
+	// and so is a context the callback kept for work after its commit.
 	if err := write(strict, context.Background(), nothing); err != nil {
 		t.Fatalf("a transaction after a nested refusal: %v", err)
+	}
+	var kept context.Context
+	if err := write(strict, context.Background(), func(ctx context.Context) error { kept = ctx; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if err := write(strict, kept, nothing); err != nil {
+		t.Fatalf("a transaction on a context kept past its callback: %v", err)
 	}
 }
 
@@ -176,6 +184,20 @@ func TestStatementsThatEndTheTransactionOrChangeItsRoleAreRefused(t *testing.T) 
 		"RESET ALL":                            true,
 		"RESET SESSION AUTHORIZATION":          true,
 
+		"UPDATE t SET x = 1; COMMIT":                   true,
+		"SELECT 1;\n-- then\n RESET ROLE":              true,
+		"SELECT $1; rollback":                          true,
+		"SELECT E'it\\'s'; COMMIT":                     true,
+		"SELECT ';COMMIT'":                             false,
+		"SELECT 'it''s; COMMIT'":                       false,
+		"SELECT E'\\'; COMMIT'":                        false,
+		`SELECT 1 AS "x; COMMIT"`:                      false,
+		"SELECT $$; ROLLBACK$$":                        false,
+		"DO $body$ BEGIN PERFORM 1; END $body$":        false,
+		"SELECT 1 -- ; COMMIT":                         false,
+		"SELECT 1 /* ; COMMIT */":                      false,
+		"SET LOCAL role.audit = 'on'":                  false,
+		"SET LOCAL role2 = 'x'":                        false,
 		"SELECT 1":                                     false,
 		"":                                             false,
 		"SET LOCAL statement_timeout = '5s'":           false,
@@ -265,6 +287,33 @@ func TestSavepointUndoesItsOwnFailureAndKeepsTheTransaction(t *testing.T) {
 	}
 	if got := statements(backend.tx); !reflect.DeepEqual(got, want) || !backend.tx.committed {
 		t.Fatalf("committed=%t statements=%q, want %q", backend.tx.committed, got, want)
+	}
+}
+
+func TestSavepointUndoesAPanicTheCallerRecovers(t *testing.T) {
+	backend := &fakeBeginner{tx: &fakeTransaction{}}
+	store := newTestStore(t, backend, backend, FixedBinder(strictBinding()), testRoles)
+	if err := store.Write(context.Background(), func(ctx context.Context, tx WriteTx) error {
+		func() {
+			defer func() { _ = recover() }()
+			_ = Savepoint(ctx, tx, func(ctx context.Context, tx WriteTx) error {
+				if _, err := tx.Exec(ctx, "INSERT 1"); err != nil {
+					return err
+				}
+				panic("repository bug")
+			})
+		}()
+		return Savepoint(ctx, tx, func(context.Context, WriteTx) error { return nil })
+	}); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		"SAVEPOINT codefly_savepoint_1", "INSERT 1",
+		"ROLLBACK TO SAVEPOINT codefly_savepoint_1", "RELEASE SAVEPOINT codefly_savepoint_1",
+		"SAVEPOINT codefly_savepoint_1", "RELEASE SAVEPOINT codefly_savepoint_1",
+	}
+	if got := statements(backend.tx); !reflect.DeepEqual(got, want) {
+		t.Fatalf("statements=%q, want %q", got, want)
 	}
 }
 

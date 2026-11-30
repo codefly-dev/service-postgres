@@ -10,6 +10,8 @@ from .errors import (
     NoPrincipalError,
     NoReachError,
     ReadOnlyError,
+    TransactionAbortedError,
+    TransactionClosedError,
     TransactionControlError,
     UnauthenticatedError,
     UnauthorizedError,
@@ -44,7 +46,8 @@ from .store import (
 __all__ = [
     "Access", "Binding", "Capability", "InvalidReachError", "Mode", "ModeNotGrantedError",
     "NestedTransactionError", "NoBindingError", "NoPartitionError", "NoPrincipalError", "NoReachError",
-    "ReadOnlyError", "ReadTx", "RetryPolicy", "Roles", "Settings", "Store", "TransactionControlError",
+    "ReadOnlyError", "ReadTx", "RetryPolicy", "Roles", "Settings", "Store", "TransactionAbortedError",
+    "TransactionClosedError", "TransactionControlError",
     "TransactionInfo", "TransactionResult", "TransactionTracer", "UnauthenticatedError",
     "UnauthorizedError", "UnknownAccessError", "UnknownModeError", "WriteExceedsReadError", "WriteTx",
     "access_roles", "is_check_violation", "is_deadlock_detected", "is_foreign_key_violation",

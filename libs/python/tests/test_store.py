@@ -10,6 +10,7 @@ import pytest
 from codefly_postgres import (
     Access,
     Binding,
+    Capability,
     InvalidReachError,
     Mode,
     ModeNotGrantedError,
@@ -23,6 +24,8 @@ from codefly_postgres import (
     Roles,
     Settings,
     Store,
+    TransactionAbortedError,
+    TransactionClosedError,
     TransactionControlError,
     UnauthenticatedError,
     UnauthorizedError,
@@ -53,7 +56,11 @@ class FakeConnection:
         self.pool.sent.append((sql, params))
         for prefix, error in self.pool.failures.items():
             if sql.startswith(prefix):
+                if isinstance(error, asyncio.Event):  # hold the statement until cancelled
+                    error.set()
+                    await asyncio.sleep(3600)
                 raise error
+        self.statusmessage = self.pool.commit_tag if sql == "COMMIT" else "OK"
         return self
 
     def cursor(self, **_):
@@ -65,7 +72,7 @@ class FakeConnection:
 
 class FakePool:
     def __init__(self):
-        self.sent, self.failures, self.acquired = [], {}, 0
+        self.sent, self.failures, self.acquired, self.commit_tag = [], {}, 0, "COMMIT"
 
     @contextlib.asynccontextmanager
     async def connection(self):
@@ -196,8 +203,13 @@ async def test_access_and_roles_decide_who_gets_a_transaction():
         Store(FakePool(), FakePool(), strict, ROLES, write_isolation="read uncommitted")
     with pytest.raises(ValueError):
         await open_store("postgresql://app@db/x", "postgresql://app@db/x", strict, ROLES)
-    with pytest.raises(ValueError):
-        await open_store("postgresql://ro@db/x?options=-c%20role%3Dapp_x_strict_write", "postgresql://rw@db/x", strict, ROLES)
+    for read_only, read_write in (
+        ("postgresql://ro@db/x?options=-c%20role%3Dapp_x_strict_write", "postgresql://rw@db/x"),
+        ("postgresql://ro@db/x?options=--role%3Dapp_x_strict_write", "postgresql://rw@db/x"),
+        ("postgresql://ro@db/x", "postgresql://db/x"),  # a login left to the environment
+    ):
+        with pytest.raises(ValueError):
+            await open_store(read_only, read_write, strict, ROLES)
 
 
 async def test_a_capability_carries_a_recorded_binding_and_is_its_stores_alone():
@@ -216,6 +228,12 @@ async def test_a_capability_carries_a_recorded_binding_and_is_its_stores_alone()
     with pytest.raises(NoBindingError):
         await store.read(nothing)
     assert "human:dana" not in repr(capability)
+    with pytest.raises(AttributeError):  # it cannot be pointed at another store
+        capability._store = other
+    # One built around Store.capability is validated when it is used.
+    forged = Capability(store, strict(mode="anything", reach="s1"))
+    with forged.bound(), pytest.raises(UnknownModeError):
+        await store.read(nothing)
 
 
 async def test_a_failed_callback_rolls_back_and_a_failed_commit_is_not_reused():
@@ -233,6 +251,22 @@ async def test_a_failed_callback_rolls_back_and_a_failed_commit_is_not_reused():
     with pytest.raises(KeyError) as failed:
         await store.write(failing)
     assert writer.last.closed and "rollback also failed" in failed.value.__notes__[0]
+
+    # A statement failed, the callback swallowed it, and the database answered
+    # COMMIT with ROLLBACK: that is not a commit.
+    store, _, writer = store_for(strict())
+    writer.commit_tag = "ROLLBACK"
+    with pytest.raises(TransactionAbortedError):
+        await store.write(lambda tx: asyncio.sleep(0, "value"))
+
+    # A cancellation that arrives while the rollback is in flight is not lost.
+    store, _, writer = store_for(strict())
+    writer.failures["ROLLBACK"] = rolling_back = asyncio.Event()
+    task = asyncio.ensure_future(store.write(failing))
+    await rolling_back.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
 
     store, _, writer = store_for(strict())
     writer.failures["COMMIT"] = server_error("40001")
@@ -260,6 +294,27 @@ async def test_nested_transactions_are_refused_only_when_asked_and_only_on_the_s
     assert reader.acquired == 0 and writer.acquired == 1
     await store.write(nothing)  # the guard ended with the callback
 
+    # A task the callback started copied its context; once the callback has
+    # returned, that task is not inside a transaction, and its handle is dead.
+    proceed, kept = asyncio.Event(), {}
+
+    async def later(tx):
+        await proceed.wait()
+        await store.read(nothing)
+        with pytest.raises(TransactionClosedError):
+            await tx.execute("SELECT late")
+        with pytest.raises(TransactionClosedError):
+            async with tx.savepoint():
+                pass
+
+    async def spawning(tx):
+        kept["task"] = asyncio.ensure_future(later(tx))
+
+    await store.write(spawning)
+    proceed.set()
+    await kept["task"]
+    assert "SELECT late" not in writer.statements()
+
 
 def test_statements_that_end_the_transaction_or_change_its_role_are_refused():
     refused = [
@@ -273,6 +328,14 @@ def test_statements_that_end_the_transaction_or_change_its_role_are_refused():
         "SELECT 1", "", "SET LOCAL statement_timeout = '5s'", "SET LOCAL lock_timeout = 100", "RESET statement_timeout",
         "PREPARE plan AS SELECT 1", "INSERT INTO commits (note) VALUES (%s)", "UPDATE roles SET role = 'admin'",
         "SELECT 'COMMIT'", "WITH begin AS (SELECT 1) SELECT * FROM begin", "ENDPOINT",
+    ]
+    refused += [
+        "UPDATE t SET x = 1; COMMIT", "SELECT 1;\n-- then\n RESET ROLE", "SELECT $1; rollback", "SELECT E'it\\'s'; COMMIT",
+    ]
+    accepted += [
+        "SELECT ';COMMIT'", "SELECT 'it''s; COMMIT'", "SELECT E'\\'; COMMIT'", 'SELECT 1 AS "x; COMMIT"',
+        "SELECT $$; ROLLBACK$$", "DO $body$ BEGIN PERFORM 1; END $body$", "SELECT 1 -- ; COMMIT",
+        "SELECT 1 /* ; COMMIT */", "SET LOCAL role.audit = 'on'", "SET LOCAL role2 = 'x'",
     ]
     for statement in refused:
         with pytest.raises(TransactionControlError):
@@ -375,4 +438,11 @@ def test_sqlstate_helpers_read_chained_and_grouped_errors():
     assert sqlstate(grouped) == "23505" and is_unique_violation(grouped)
     assert not is_unique_violation(grouped, "users_key")  # a fake error names no constraint
     assert sqlstate(OSError("eof")) == "" and sqlstate(None) == ""
+    try:  # ``from None`` says the conflict is not this error's cause
+        try:
+            raise server_error("40001")
+        except psycopg.Error:
+            raise LookupError("not found") from None
+    except LookupError as replaced:
+        assert not is_retryable(replaced)
     assert not is_retryable(unique) and is_retryable(server_error("40P01"))

@@ -76,7 +76,15 @@ func (w writeTx) Savepoint(ctx context.Context, fn func(context.Context, WriteTx
 	if _, err := w.tx.Exec(ctx, "SAVEPOINT "+name); err != nil {
 		return fmt.Errorf("open scoped Postgres savepoint: %w", err)
 	}
+	returned := false
+	defer func() {
+		if !returned { // fn panicked: undo it even if the caller recovers
+			_, _ = w.tx.Exec(ctx, "ROLLBACK TO SAVEPOINT "+name)
+			_, _ = w.tx.Exec(ctx, "RELEASE SAVEPOINT "+name)
+		}
+	}()
 	failure := fn(ctx, w)
+	returned = true
 	if failure != nil {
 		if _, err := w.tx.Exec(ctx, "ROLLBACK TO SAVEPOINT "+name); err != nil {
 			return errors.Join(failure, fmt.Errorf("roll back scoped Postgres savepoint: %w", err))

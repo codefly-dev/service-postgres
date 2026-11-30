@@ -510,7 +510,8 @@ fails on a live connection is joined to the error that caused it.
 `ROLLBACK`, `BEGIN`, `SAVEPOINT`, `RELEASE`, `DISCARD`, `SET [LOCAL] ROLE`,
 `SET SESSION AUTHORIZATION` and `RESET ROLE` / `RESET ALL` through `Query`,
 `QueryRow`, `Exec` or a batch are `ErrTransactionControl`. That catches the
-mistake by the statement's leading keywords. It is not a sandbox: `set_config`
+mistake by the leading keywords of each statement in the string, so
+`"UPDATE …; COMMIT"` is refused too. It is not a sandbox: `set_config`
 or a function can still do it, and what such SQL can reach is fenced by the
 login's role memberships, as *Who enforces what* says.
 

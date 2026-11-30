@@ -16,7 +16,8 @@ def _reported(err: BaseException | None, seen: set[int] | None = None) -> psycop
             for inner in err.exceptions:
                 if (found := _reported(inner, seen)) is not None:
                     return found
-        err = err.__cause__ or err.__context__
+        # ``raise ... from None`` says the earlier error is not this one's cause.
+        err = err.__cause__ or (None if err.__suppress_context__ else err.__context__)
     return None
 
 
