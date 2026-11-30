@@ -1,12 +1,16 @@
 *.so
 .idea
 go.work*
+
+# Python client library.
+/libs/python/.venv/
+__pycache__/
+.pytest_cache/
+*.egg-info/
 dist
 
 dist/
 
-# Rust client build output.
-/libs/rust/target/
 
 # Compiled agent binary — never track binaries.
 /service-postgres

@@ -53,12 +53,12 @@ func TestRowScopeStoreBindsEachModeOnTheRuntimeLogins(t *testing.T) {
 	sandbox.Exec(t, sandbox.Fixture, rowScopeSeed)
 	ctx := spikeContext(t)
 
-	dana := postgres.Binding{Partition: "t1", Principal: "human:a", Reach: []string{"s1"}, Mode: postgres.Strict, Actor: "service:wiki"}
+	dana := postgres.Binding{Partition: "t1", Principal: "human:a", Reach: []string{"s1"}, Mode: postgres.Strict, Actor: "service:wiki", Access: postgres.ReadWrite}
 	strict := openRowScopeStore(t, sandbox, dana, sandbox.Roles())
 	if got := readBodies(t, strict); got != "a-private,b-shared" {
 		t.Fatalf("strict read %q", got)
 	}
-	installation := postgres.Binding{Partition: "t1", Principal: "agent:s1", Reach: []string{"s1"}, Mode: postgres.Privileged}
+	installation := postgres.Binding{Partition: "t1", Principal: "agent:s1", Reach: []string{"s1"}, Mode: postgres.Privileged, Access: postgres.ReadWrite}
 	privileged := openRowScopeStore(t, sandbox, installation, sandbox.Roles())
 	if got := readBodies(t, privileged); got != "a-private,b-private,b-shared" {
 		t.Fatalf("privileged read %q", got)
@@ -127,7 +127,7 @@ func TestRowScopeModeIsFencedByTheLoginsMembership(t *testing.T) {
 	}
 	sandbox.Exec(t, sandbox.Owner, rowscope.Script(grant))
 
-	installation := postgres.Binding{Partition: "t1", Principal: "agent:s1", Reach: []string{"s1"}, Mode: postgres.Privileged}
+	installation := postgres.Binding{Partition: "t1", Principal: "agent:s1", Reach: []string{"s1"}, Mode: postgres.Privileged, Access: postgres.ReadWrite}
 	// Even a Store misconfigured to name the privileged role cannot assume it.
 	store, closeStore, err := postgres.OpenStore(ctx, peopleRO, peopleRW, postgres.FixedBinder(installation), sandbox.Roles())
 	if err != nil {
@@ -180,7 +180,7 @@ func TestRowScopeProtectIsIdempotentAndLeavesOtherRolesAlone(t *testing.T) {
 		}
 		sandbox.Exec(t, sandbox.Owner, rowscope.Script(again))
 	}
-	store := openRowScopeStore(t, sandbox, postgres.Binding{Partition: "t1", Principal: "human:a", Reach: []string{"s1"}, Mode: postgres.Strict}, sandbox.Roles())
+	store := openRowScopeStore(t, sandbox, postgres.Binding{Partition: "t1", Principal: "human:a", Reach: []string{"s1"}, Mode: postgres.Strict, Access: postgres.ReadWrite}, sandbox.Roles())
 	for statement, state := range map[string]string{`UPDATE item SET body = 'x'`: "", `UPDATE item SET shared = true`: insufficientPrivilege} {
 		err := store.Write(ctx, func(ctx context.Context, tx postgres.WriteTx) error {
 			_, err := tx.Exec(ctx, statement)
@@ -281,15 +281,29 @@ func TestRowScopeSessionDefaultRoleMustHoldNothing(t *testing.T) {
 	if _, err := raw.Exec(ctx, `SELECT * FROM item`); sqlState(err) != insufficientPrivilege {
 		t.Fatalf("a connection that skipped the Store read the table: %v", err)
 	}
-	store := openRowScopeStore(t, sandbox, postgres.Binding{Partition: "t1", Principal: "human:a", Reach: []string{"s1"}, Mode: postgres.Strict}, sandbox.Roles())
+	store := openRowScopeStore(t, sandbox, postgres.Binding{Partition: "t1", Principal: "human:a", Reach: []string{"s1"}, Mode: postgres.Strict, Access: postgres.ReadWrite}, sandbox.Roles())
 	if got := readBodies(t, store); got != "a-private,b-shared" {
 		t.Fatalf("strict read %q", got)
 	}
-	// RESET ROLE inside the transaction lands on the powerless default.
+	// RESET ROLE inside a transaction lands on the powerless default. The
+	// Store refuses to send it...
 	if err := store.Write(ctx, func(ctx context.Context, tx postgres.WriteTx) error {
 		_, err := tx.Exec(ctx, `RESET ROLE; SELECT * FROM item`)
 		return err
-	}); sqlState(err) != insufficientPrivilege {
+	}); !errors.Is(err, postgres.ErrTransactionControl) {
+		t.Fatalf("RESET ROLE through the Store: %v, want ErrTransactionControl", err)
+	}
+	// ...and around the Store, bound as the Store binds, the database refuses
+	// what follows it.
+	tx, err := raw.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(context.Background())
+	if _, err := tx.Exec(ctx, `SELECT set_config('role', $1, true)`, sandbox.Role("strict_write")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(ctx, `RESET ROLE; SELECT * FROM item`); sqlState(err) != insufficientPrivilege {
 		t.Fatalf("RESET ROLE reached the table: %v", err)
 	}
 }
@@ -390,7 +404,7 @@ func TestRowScopeAccessIsFencedByTheLoginsMembership(t *testing.T) {
 	sandbox.Migrate(t, "item")
 	sandbox.Exec(t, sandbox.Fixture, rowScopeSeed)
 	ctx := spikeContext(t)
-	dana := postgres.Binding{Partition: "t1", Principal: "human:a", Reach: []string{"s1"}, Mode: postgres.Strict}
+	dana := postgres.Binding{Partition: "t1", Principal: "human:a", Reach: []string{"s1"}, Mode: postgres.Strict, Access: postgres.ReadWrite}
 	crossed := openRowScopeStore(t, sandbox, dana, postgres.Roles{StrictRead: sandbox.Role("strict_write"), StrictWrite: sandbox.Role("strict_read")})
 	if err := crossed.Read(ctx, func(context.Context, postgres.ReadTx) error {
 		t.Fatal("the reader's login assumed a write role")
@@ -440,6 +454,7 @@ func TestRowScopePrivilegedReadWithStrictWrite(t *testing.T) {
 	ctx := spikeContext(t)
 	store := openRowScopeStore(t, sandbox, postgres.Binding{
 		Partition: "t1", Principal: "human:a", Reach: []string{"s1"}, Mode: postgres.Privileged, WriteMode: postgres.Strict,
+		Access: postgres.ReadWrite,
 	}, sandbox.Roles())
 	if got := readBodies(t, store); got != "a-private,b-private,b-shared" {
 		t.Fatalf("read %q, want every principal's rows", got)
@@ -492,6 +507,7 @@ func TestRowScopeWriteReachIsNarrowerThanTheReach(t *testing.T) {
 		sandbox.Exec(t, sandbox.Fixture, `TRUNCATE item`, rowScopeSeed)
 		store := openRowScopeStore(t, sandbox, postgres.Binding{
 			Partition: "t1", Principal: "human:a", Reach: []string{"s1", "s2"}, WriteReach: []string{"s1"}, Mode: test.mode,
+			Access: postgres.ReadWrite,
 		}, sandbox.Roles())
 		if err := store.Write(ctx, func(ctx context.Context, tx postgres.WriteTx) error {
 			if got := scalar[string](t, ctx, tx, `SELECT current_setting('codefly.current_scopes') || '|' || current_setting('codefly.current_write_scopes')`); got != "s1,s2|s1" {
@@ -536,7 +552,7 @@ func TestRowScopeTwoRoleStoreKeepsWorkingAndCanAdoptTheFour(t *testing.T) {
 	table := sandbox.MigrateTwoRoles(t, "item")[0]
 	sandbox.Exec(t, sandbox.Fixture, rowScopeSeed)
 	ctx := spikeContext(t)
-	dana := postgres.Binding{Partition: "t1", Principal: "human:a", Reach: []string{"s1", "s2"}, Mode: postgres.Strict}
+	dana := postgres.Binding{Partition: "t1", Principal: "human:a", Reach: []string{"s1", "s2"}, Mode: postgres.Strict, Access: postgres.ReadWrite}
 	store := openRowScopeStore(t, sandbox, dana, sandbox.TwoRoles())
 	if got := readBodies(t, store); got != "a-in-s2,a-private,b-shared" {
 		t.Fatalf("strict read %q", got)

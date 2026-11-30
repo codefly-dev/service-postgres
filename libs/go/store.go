@@ -157,6 +157,10 @@ type config struct {
 	writeReachSetting    string
 	operationTimeout     time.Duration
 	readIsolation        pgx.TxIsoLevel
+	writeIsolation       pgx.TxIsoLevel
+	rejectNested         bool
+	implicitReadWrite    bool
+	tracer               TransactionTracer
 	accessTokenProvider  AccessTokenProvider
 	externalIdentity     string
 	restrictedSession    bool
@@ -259,7 +263,7 @@ func (f *Factory) Reader(ctx context.Context) (*Reader, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Reader{beginner: f.reader, scope: scope, operationTimeout: f.config.operationTimeout, isolation: f.config.readIsolation}, nil
+	return &Reader{plan: f.config.plan(f, "factory", f.reader, scope, f.config.readIsolation)}, nil
 }
 
 // Writer resolves the authenticated principal and requires an explicit
@@ -272,7 +276,7 @@ func (f *Factory) Writer(ctx context.Context) (*Writer, error) {
 	if err := f.authenticator.AuthorizeDatabaseWrite(ctx, principal); err != nil {
 		return nil, errors.Join(ErrUnauthorized, err)
 	}
-	return &Writer{beginner: f.writer, scope: scope, operationTimeout: f.config.operationTimeout}, nil
+	return &Writer{plan: f.config.plan(f, "factory", f.writer, scope, f.config.writeIsolation)}, nil
 }
 
 // RequireTenant verifies that a tenant identity embedded in an immutable
@@ -332,10 +336,7 @@ func (f *Factory) principal(ctx context.Context) (Principal, transactionScope, e
 // Reader is a transaction-scoped read capability, bound to an authenticated
 // principal by Factory or to an explicit service-owned Maintenance capability.
 type Reader struct {
-	isolation        pgx.TxIsoLevel
-	beginner         transactionBeginner
-	scope            transactionScope
-	operationTimeout time.Duration
+	plan transactionPlan
 }
 
 // InTransaction runs fn in a database-enforced read-only transaction after
@@ -344,16 +345,14 @@ func (r *Reader) InTransaction(ctx context.Context, fn func(context.Context, Rea
 	if fn == nil {
 		return errors.New("read transaction callback is required")
 	}
-	return runTransaction(ctx, r.beginner, r.scope, r.operationTimeout, pgx.ReadOnly, r.isolation, func(ctx context.Context, tx transaction) error {
+	return runTransaction(ctx, r.plan, pgx.ReadOnly, func(ctx context.Context, tx transaction) error {
 		return fn(ctx, readTx{tx: tx})
 	})
 }
 
 // Writer is an authenticated, authorized, principal-bound write capability.
 type Writer struct {
-	beginner         transactionBeginner
-	scope            transactionScope
-	operationTimeout time.Duration
+	plan transactionPlan
 }
 
 // InTransaction runs fn in a read-write transaction after installing
@@ -362,8 +361,8 @@ func (w *Writer) InTransaction(ctx context.Context, fn func(context.Context, Wri
 	if fn == nil {
 		return errors.New("write transaction callback is required")
 	}
-	return runTransaction(ctx, w.beginner, w.scope, w.operationTimeout, pgx.ReadWrite, "", func(ctx context.Context, tx transaction) error {
-		return fn(ctx, writeTx{tx: tx, tenantSetting: w.scope.tenantSetting})
+	return runTransaction(ctx, w.plan, pgx.ReadWrite, func(ctx context.Context, tx transaction) error {
+		return fn(ctx, writeTx{tx: tx, tenantSetting: w.plan.scope.tenantSetting, savepoints: new(int)})
 	})
 }
 
@@ -386,6 +385,7 @@ type transaction interface {
 	QueryRow(context.Context, string, ...any) pgx.Row
 	Exec(context.Context, string, ...any) (pgconn.CommandTag, error)
 	CopyFrom(context.Context, pgx.Identifier, []string, pgx.CopyFromSource) (int64, error)
+	SendBatch(context.Context, *pgx.Batch) pgx.BatchResults
 	Commit(context.Context) error
 	Rollback(context.Context) error
 }
@@ -403,28 +403,53 @@ type readTx struct {
 }
 
 func (r readTx) Query(ctx context.Context, sql string, arguments ...any) (pgx.Rows, error) {
+	if err := checkStatement(sql); err != nil {
+		return nil, err
+	}
 	return r.tx.Query(ctx, sql, arguments...)
 }
 
 func (r readTx) QueryRow(ctx context.Context, sql string, arguments ...any) pgx.Row {
+	if err := checkStatement(sql); err != nil {
+		return refusedRow{err: err}
+	}
 	return r.tx.QueryRow(ctx, sql, arguments...)
+}
+
+func (r readTx) SendBatch(ctx context.Context, batch *pgx.Batch) (pgx.BatchResults, error) {
+	return sendBatch(ctx, r.tx, batch)
 }
 
 type writeTx struct {
 	tx            transaction
 	tenantSetting string
+	// savepoints numbers the transaction's savepoints, so nested ones are distinct.
+	savepoints *int
 }
 
 func (w writeTx) Query(ctx context.Context, sql string, arguments ...any) (pgx.Rows, error) {
+	if err := checkStatement(sql); err != nil {
+		return nil, err
+	}
 	return w.tx.Query(ctx, sql, arguments...)
 }
 
 func (w writeTx) QueryRow(ctx context.Context, sql string, arguments ...any) pgx.Row {
+	if err := checkStatement(sql); err != nil {
+		return refusedRow{err: err}
+	}
 	return w.tx.QueryRow(ctx, sql, arguments...)
 }
 
 func (w writeTx) Exec(ctx context.Context, sql string, arguments ...any) (pgconn.CommandTag, error) {
+	if err := checkStatement(sql); err != nil {
+		return pgconn.CommandTag{}, err
+	}
 	return w.tx.Exec(ctx, sql, arguments...)
+}
+
+func (w writeTx) SendBatch(ctx context.Context, batch *pgx.Batch) (pgx.BatchResults, error) {
+	return sendBatch(ctx, w.tx, batch)
 }
 
 // CopyIntoTemporaryTable exposes pgx's bounded streaming copy path without
@@ -477,46 +502,186 @@ func (w writeTx) ScopedAdvisoryLock(ctx context.Context, namespace string, compo
 	return nil
 }
 
-func runTransaction(
-	ctx context.Context,
-	beginner transactionBeginner,
-	scope transactionScope,
-	operationTimeout time.Duration,
-	accessMode pgx.TxAccessMode,
-	isolation pgx.TxIsoLevel,
-	callback func(context.Context, transaction) error,
-) error {
+// transactionPlan is everything one transaction of a Reader or a Writer is run
+// with, decided when the capability was resolved.
+type transactionPlan struct {
+	beginner         transactionBeginner
+	scope            transactionScope
+	operationTimeout time.Duration
+	isolation        pgx.TxIsoLevel
+	// owner is the Factory, Store or Maintenance the capability came from: a
+	// transaction is nested when its owner already has one open on the context.
+	owner        any
+	boundary     string
+	rejectNested bool
+	tracer       TransactionTracer
+}
+
+func (c config) plan(owner any, boundary string, beginner transactionBeginner, scope transactionScope, isolation pgx.TxIsoLevel) transactionPlan {
+	return transactionPlan{
+		beginner: beginner, scope: scope, operationTimeout: c.operationTimeout, isolation: isolation,
+		owner: owner, boundary: boundary, rejectNested: c.rejectNested, tracer: c.tracer,
+	}
+}
+
+// ErrNestedTransaction: a transaction was opened from inside the callback of
+// another transaction of the same Factory, Store or Maintenance, which was
+// built WithoutNestedTransactions.
+var ErrNestedTransaction = errors.New("postgres: a transaction is already open on this context; pass its ReadTx or WriteTx instead of opening another")
+
+// WithoutNestedTransactions refuses, with ErrNestedTransaction and before a
+// connection is acquired, a transaction opened with the context of another
+// transaction's callback on the same Factory, Store or Maintenance.
+//
+// Such a transaction is not part of the outer one. It runs on a second
+// connection, commits or rolls back on its own, cannot see the outer one's
+// uncommitted rows, can wait forever on a lock the outer one holds, and holds
+// two connections of the pool per call. Work that belongs together takes the
+// callback's ReadTx or WriteTx as a parameter; work that may fail on its own
+// uses Savepoint. Only the context is checked: a transaction opened on a
+// context that did not come from the callback is not seen.
+func WithoutNestedTransactions() Option {
+	return func(configuration *config) error {
+		configuration.rejectNested = true
+		return nil
+	}
+}
+
+type openTransactionKey struct{}
+
+// openTransaction is the chain of transactions open on a context.
+type openTransaction struct {
+	owner any
+	outer *openTransaction
+}
+
+func nestedIn(ctx context.Context, owner any) bool {
+	open, _ := ctx.Value(openTransactionKey{}).(*openTransaction)
+	for ; open != nil; open = open.outer {
+		if open.owner == owner {
+			return true
+		}
+	}
+	return false
+}
+
+// rollbackTimeout bounds the rollback of a transaction whose own context has
+// already ended.
+const rollbackTimeout = 5 * time.Second
+
+var errTransactionPanicked = errors.New("scoped Postgres transaction callback panicked")
+
+func runTransaction(ctx context.Context, plan transactionPlan, accessMode pgx.TxAccessMode, callback func(context.Context, transaction) error) error {
 	if ctx == nil {
 		return errors.New("scoped Postgres transaction context is required")
 	}
-	if operationTimeout > 0 {
+	nested := nestedIn(ctx, plan.owner)
+	if nested && plan.rejectNested {
+		return ErrNestedTransaction
+	}
+	outer, _ := ctx.Value(openTransactionKey{}).(*openTransaction)
+	open := &openTransaction{owner: plan.owner, outer: outer}
+	if plan.tracer == nil {
+		return executeTransaction(ctx, plan, accessMode, open, callback, &TransactionResult{})
+	}
+	result := TransactionResult{Info: plan.info(ctx, accessMode, nested)}
+	if traced := plan.tracer.TransactionStart(ctx, result.Info); traced != nil {
+		ctx = traced
+	}
+	started := time.Now()
+	panicked := true
+	defer func() {
+		if panicked {
+			result.Err = errTransactionPanicked
+		}
+		result.Total = time.Since(started)
+		plan.tracer.TransactionEnd(ctx, result)
+	}()
+	result.Err = executeTransaction(ctx, plan, accessMode, open, callback, &result)
+	panicked = false
+	return result.Err
+}
+
+func executeTransaction(
+	ctx context.Context,
+	plan transactionPlan,
+	accessMode pgx.TxAccessMode,
+	open *openTransaction,
+	callback func(context.Context, transaction) error,
+	result *TransactionResult,
+) error {
+	if plan.operationTimeout > 0 {
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, operationTimeout)
+		ctx, cancel = context.WithTimeout(ctx, plan.operationTimeout)
 		defer cancel()
 	}
-	tx, err := beginner.BeginTx(ctx, pgx.TxOptions{AccessMode: accessMode, IsoLevel: isolation})
+	mark := time.Now()
+	tx, err := plan.beginner.BeginTx(ctx, pgx.TxOptions{AccessMode: accessMode, IsoLevel: plan.isolation})
+	result.Begin = time.Since(mark)
 	if err != nil {
 		return fmt.Errorf("begin scoped Postgres transaction: %w", err)
 	}
-	defer tx.Rollback(ctx)
+	settled := false
+	defer func() {
+		if !settled { // the callback panicked
+			_ = rollbackTransaction(ctx, tx)
+		}
+	}()
 
+	mark = time.Now()
+	err = installScope(ctx, tx, plan.scope)
+	result.Bind = time.Since(mark)
+	if err == nil {
+		mark = time.Now()
+		err = callback(context.WithValue(ctx, openTransactionKey{}, open), tx)
+		result.Work = time.Since(mark)
+	}
+	if err != nil {
+		settled = true
+		return errors.Join(err, rollbackTransaction(ctx, tx))
+	}
+	settled = true
+	mark = time.Now()
+	err = tx.Commit(ctx)
+	result.Commit = time.Since(mark)
+	if err != nil {
+		// Commit ended the transaction either way; there is nothing to roll back.
+		return fmt.Errorf("commit scoped Postgres transaction: %w", err)
+	}
+	result.Committed = true
+	return nil
+}
+
+func installScope(ctx context.Context, tx transaction, scope transactionScope) error {
 	if scope.bound != nil {
 		if err := installBinding(ctx, tx, scope); err != nil {
 			return fmt.Errorf("install Postgres transaction binding: %w", err)
 		}
-	} else if _, err := tx.Exec(ctx,
+		return nil
+	}
+	if _, err := tx.Exec(ctx,
 		`SELECT set_config($1, $2, true), set_config($3, $4, true)`,
 		scope.tenantSetting, scope.tenantID, scope.userSetting, scope.userID,
 	); err != nil {
 		return fmt.Errorf("install Postgres transaction scope: %w", err)
 	}
-	if err := callback(ctx, tx); err != nil {
-		return err
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return fmt.Errorf("commit scoped Postgres transaction: %w", err)
-	}
 	return nil
+}
+
+// rollbackTransaction rolls back on a context that outlives the operation's:
+// a callback that failed because its deadline passed still gets its rollback
+// sent, and the connection goes back to the pool usable.
+func rollbackTransaction(ctx context.Context, tx transaction) error {
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), rollbackTimeout)
+	defer cancel()
+	err := tx.Rollback(cleanup)
+	// When the operation's context ended mid-statement pgx has already closed
+	// the connection, and the server discards the transaction with it: the
+	// rollback that could not be sent is not a second failure to report.
+	if err == nil || errors.Is(err, pgx.ErrTxClosed) || ctx.Err() != nil {
+		return nil
+	}
+	return fmt.Errorf("roll back scoped Postgres transaction: %w", err)
 }
 
 func configured(options ...Option) (config, error) {
