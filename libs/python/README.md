@@ -1,16 +1,21 @@
 # Postgres Python library
 
 The Python counterpart of [`libs/go`](../go/README.md), for services built on
-psycopg 3 with `asyncio`. It installs the same transaction-local settings and
+asyncpg. It installs the same transaction-local settings and
 assumes the same roles in the same single statement, so a table protected by
 package `rowscope` is confined identically for a Go and a Python service.
 
 It covers the **bound transaction**: `Store`, `Binding`, read and write
-transactions, and what only the owner of the transaction can do. It opens its
-pools from a plain connection string. It does **not** yet have what the Go
+transactions, what only the owner of the transaction can do, and `Maintenance`
+for work that belongs to no caller. It does **not** yet have what the Go
 library has for the connection itself — connection profiles, cloud identity
 (Cloud SQL connector, Entra tokens), trust anchors, connection policies — nor
-`Factory` or `Maintenance`.
+`Factory`. Until it does, a deployment that needs any of those builds its own
+asyncpg pools and hands them to `Store(reader, writer, binder, roles)`.
+
+The driver is asyncpg because that is what the Python services this library is
+for already use: a transaction handle has asyncpg's `fetch`, `fetchrow`,
+`fetchval`, `execute` and `executemany`, with `$1` parameters.
 
 ```python
 from codefly_postgres import Access, Binding, Mode, access_roles, open_store
@@ -26,8 +31,7 @@ store, close = await open_store(read_only_dsn, read_write_dsn, binder, access_ro
 await store.verify_roles()         # at startup: each login can assume its roles
 
 async def rename(tx):
-    cursor = await tx.execute("UPDATE item SET body = %s WHERE id = %s RETURNING id", (body, item_id))
-    return (await cursor.fetchone())[0]
+    return await tx.fetchval("UPDATE item SET body = $1 WHERE id = $2 RETURNING id", body, item_id)
 
 renamed = await store.write(rename)
 ```
@@ -40,6 +44,7 @@ renamed = await store.write(rename)
 | `Binding` | per call, by your binder | one call | yes: partition (the tenant), principal (the user), reach, mode, access |
 | `ReadTx` / `WriteTx` | inside `store.read` / `store.write` | the callback | yes, as a role and settings on the connection until commit or rollback |
 | `Capability` | `store.capability(binding)`, when a job is admitted | the job record | yes: one recorded Binding, honoured by its own Store only |
+| `Maintenance` | at startup, in the maintenance process only | the process | no, and its transactions carry none: one application role, every identity setting cleared |
 
 Repository functions take a `ReadTx` or a `WriteTx`; a `WriteTx` is a `ReadTx`.
 
@@ -50,15 +55,16 @@ Repository functions take a `ReadTx` or a `WriteTx`; a `WriteTx` is a `ReadTx`.
 | open | `OpenStore(ctx, ro, rw, binder, roles, opts...)` | `await open_store(ro, rw, binder, roles, **opts)` |
 | run | `store.Read(ctx, fn)`, `store.Write(ctx, fn)` | `await store.read(fn)`, `await store.write(fn)`; both return fn's value |
 | the call's identity | `Binder.Bind(ctx)` | `binder()`, sync or async, usually reading a `contextvar` |
-| statements | `tx.Query`, `tx.QueryRow`, `tx.Exec` | `await tx.query(sql, params)`, `await tx.execute(sql, params)`; both return a psycopg cursor |
+| statements | `tx.Query`, `tx.QueryRow`, `tx.Exec` | `await tx.fetch(sql, *args)`, `tx.fetchrow`, `tx.fetchval`, and on a `WriteTx` `tx.execute`, which returns the command tag |
 | part that may fail alone | `postgres.Savepoint(ctx, tx, fn)` | `async with tx.savepoint():` |
-| one round trip | `postgres.SendBatch(ctx, tx, batch)` | `async with tx.pipeline():` |
+| one round trip | `postgres.SendBatch(ctx, tx, batch)` | `await tx.executemany(sql, rows)`: one statement, many argument tuples |
 | lock a resource in the tenant | `tx.ScopedAdvisoryLock(ctx, ns, parts...)` | `await tx.scoped_advisory_lock(ns, *parts)`; the same key |
 | retry | `postgres.Retry(ctx, policy, op)` | `await retry(policy, op)` |
 | isolation | `WithReadIsolation`, `WithWriteIsolation` | `read_isolation=`, `write_isolation=` |
 | nesting | `WithoutNestedTransactions()` | `reject_nested=True` |
 | tracing | `WithTransactionTracer` | `tracer=` |
-| startup check | `store.VerifyRoles(ctx)` | `await store.verify_roles()` |
+| startup check | `store.VerifyRoles(ctx)` | `await store.verify_roles()`; it also refuses one login behind both pools |
+| work that belongs to no caller | `OpenMaintenance(ctx, conn, role, opts...)` | `await open_maintenance(conn, role, **opts)`, then `maintenance.read(fn)` / `maintenance.write(fn)` |
 | deadline | `WithOperationTimeout` | `operation_timeout=` seconds |
 | errors | `errors.Is(err, postgres.ErrReadOnly)` | `except ReadOnlyError` |
 | SQLSTATEs | `IsUniqueViolation(err, name)` … | `is_unique_violation(err, name)` … |
@@ -66,6 +72,27 @@ Repository functions take a `ReadTx` or a `WriteTx`; a `WriteTx` is a `ReadTx`.
 Not in Python: the two-role form of `Roles`, the deprecated `ReadOnly` field
 and implicit read-write access (a new library has no old callers to keep), and
 `CopyIntoTemporaryTable`.
+
+## Maintenance
+
+A retention job or a cross-tenant repair has no caller to bind. It gets a
+`Maintenance`, wired on its own pool and login into the process that does that
+work and no other:
+
+```python
+maintenance, close = await open_maintenance(maintenance_dsn, "app_x_maintenance")
+await maintenance.write(lambda tx: tx.execute("DELETE FROM item WHERE expires_at < now()"))
+```
+
+Each transaction assumes the application role and clears every identity
+setting, so a policy authorizes it by that role alone. It is refused, as
+`MaintenanceNotQualifiedError`, when the login may not assume the role, when
+the role can log in, or when either of them is a superuser, holds `BYPASSRLS`,
+`CREATEROLE`, `CREATEDB` or `REPLICATION`, or owns the database. It does not
+check table ownership: a table the application role owns without `FORCE ROW
+LEVEL SECURITY` is not confined for it, so migrations must force it, as
+package `rowscope` does. Go asks that once per new connection; Python asks it in every
+transaction, which costs one round trip.
 
 ## Rules that are the same in both
 
@@ -77,6 +104,9 @@ and implicit read-write access (a new library has no old callers to keep), and
 - **`COMMIT`, `ROLLBACK`, `BEGIN`, `SAVEPOINT`, `SET ROLE`, `RESET ROLE` and the
   like are `TransactionControlError`, not sent.** That catches the mistake by
   the leading keywords of each statement in the string; it is not a sandbox.
+- **A temporary table must be `ON COMMIT DROP`.** Any other stays on the pooled
+  connection, where the next caller, of any tenant, can read it; `CREATE TEMP
+  TABLE` without it is `TransactionControlError`.
 - **A callback that swallows a failed statement did not commit.** Postgres has
   aborted the transaction; `store.write` raises `TransactionAbortedError`
   instead of returning. Use `tx.savepoint()` for a step that may fail.
@@ -99,13 +129,15 @@ and implicit read-write access (a new library has no old callers to keep), and
 
 ## Installing
 
-The library is versioned with the repository: every release `vX.Y.Z` carries a
-companion tag `libs/python/vX.Y.Z` on the same commit. Until it is published
-under a name on a package index, a consumer pins that tag:
+The package has its own version, tagged `libs/python/vX.Y.Z`. Until it is
+published under a name on a package index, a consumer pins that tag:
 
 ```
-codefly-postgres @ git+https://github.com/codefly-dev/service-postgres@libs/python/v0.0.156#subdirectory=libs/python
+codefly-postgres @ git+https://github.com/codefly-dev/service-postgres@libs/python/v0.1.0#subdirectory=libs/python
 ```
+
+`0.0.156` was the only release on psycopg 3. `0.1.0` is on asyncpg, and its
+transaction handles have different methods.
 
 > **Stopgap.** A `git+https` pin is an address, not a published name: it says
 > where the bytes came from and not who released them. The platform's package

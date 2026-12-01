@@ -4,13 +4,14 @@ privilege of their own."""
 import asyncio
 import contextlib
 
-import psycopg
-import psycopg.sql
+import asyncpg
 import pytest
 
 from codefly_postgres import (
     Access,
     Binding,
+    Maintenance,
+    MaintenanceNotQualifiedError,
     Mode,
     ModeNotGrantedError,
     NestedTransactionError,
@@ -22,6 +23,7 @@ from codefly_postgres import (
     is_insufficient_privilege,
     is_serialization_failure,
     is_unique_violation,
+    open_maintenance,
     open_store,
     retry,
     sqlstate,
@@ -37,11 +39,10 @@ async def opened(sandbox, bound: Binding, roles: Roles | None = None, **options)
 
 
 async def bodies(tx) -> str:
-    cursor = await tx.query('SELECT body FROM item ORDER BY body COLLATE "C"')
-    return ",".join(row[0] for row in await cursor.fetchall())
+    return ",".join(row[0] for row in await tx.fetch('SELECT body FROM item ORDER BY body COLLATE "C"'))
 
 
-INSERT = "INSERT INTO item (tenant, scope, principal, shared, body) VALUES ('t1', %s, %s, false, %s)"
+INSERT = "INSERT INTO item (tenant, scope, principal, shared, body) VALUES ('t1', $1, $2, false, $3)"
 
 
 async def test_each_mode_reads_and_writes_what_its_binding_says(sandbox):
@@ -52,33 +53,32 @@ async def test_each_mode_reads_and_writes_what_its_binding_says(sandbox):
         assert await privileged.read(bodies) == "a-private,b-private,b-shared"
 
         async def who(tx):
-            cursor = await tx.query(
+            return await tx.fetchval(
                 "SELECT concat_ws('|', current_user, session_user, current_setting('codefly.current_user_id'),"
                 " current_setting('codefly.current_principal'), current_setting('codefly.current_scopes'),"
                 " current_setting('codefly.current_write_scopes'))"
             )
-            return (await cursor.fetchone())[0]
 
         p = sandbox.prefix
         assert await strict.read(who) == f"{p}_strict_read|{p}_ro|a|human:a|s1|"
         assert await strict.write(who) == f"{p}_strict_write|{p}_rw|a|human:a|s1|s1"
 
         async def write_own(tx):
-            await tx.execute(INSERT, ("s1", "human:a", "a-new"))
-            cursor = await tx.execute("UPDATE item SET body = body || '!'")
+            await tx.execute(INSERT, "s1", "human:a", "a-new")
+            tag = await tx.execute("UPDATE item SET body = body || '!'")
             await tx.scoped_advisory_lock("item", "a-new")
-            return cursor.rowcount
+            return tag
 
-        assert await strict.write(write_own) == 2  # its own two rows, not the shared one
+        assert await strict.write(write_own) == "UPDATE 2"  # its own two rows, not the shared one
 
         for statement, params in (
             (INSERT, ("s1", "human:b", "forged")),  # another principal's row
             (INSERT, ("s2", "human:a", "outside")),  # a scope outside its reach
-            ("UPDATE item SET principal = 'human:a'", None),  # an immutable column
-            ("TRUNCATE item", None),
+            ("UPDATE item SET principal = 'human:a'", ()),  # an immutable column
+            ("TRUNCATE item", ()),
         ):
             with pytest.raises(Exception) as refused:
-                await strict.write(lambda tx: tx.execute(statement, params))
+                await strict.write(lambda tx: tx.execute(statement, *params))
             assert is_insufficient_privilege(refused.value), statement
         assert await sandbox.bodies() == "a-in-s2,a-in-t2,a-new!,a-private!,b-private,b-shared"
     finally:
@@ -92,7 +92,7 @@ async def test_a_read_binding_cannot_write_by_any_route(sandbox):
         with pytest.raises(ReadOnlyError):
             await store.write(lambda tx: tx.execute("DELETE FROM item"))
         with pytest.raises(Exception) as refused:
-            await store.read(lambda tx: tx.query("DELETE FROM item"))
+            await store.read(lambda tx: tx.fetch("DELETE FROM item"))
         assert sqlstate(refused.value) in ("25006", "42501")  # read-only transaction, and a role with SELECT alone
         assert await store.read(bodies) == "a-private,b-shared"
     finally:
@@ -107,13 +107,12 @@ async def test_the_binding_ends_with_its_transaction_on_a_shared_connection(sand
         assert await store.read(bodies) == "a-private,b-private,b-shared"
         # Between calls the one pooled connection is the bare login again, with
         # every setting empty: nothing of the last caller is left on it.
-        async with store._reader.connection() as raw:
-            cursor = await raw.execute(
+        async with store._reader.acquire() as raw:
+            assert await raw.fetchval(
                 "SELECT concat_ws('|', current_user, current_setting('codefly.current_tenant_id', true),"
                 " current_setting('codefly.current_principal', true), current_setting('codefly.current_scopes', true))"
-            )
-            assert (await cursor.fetchone())[0] == f"{sandbox.prefix}_ro|||"
-            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            ) == f"{sandbox.prefix}_ro|||"
+            with pytest.raises(asyncpg.InsufficientPrivilegeError):
                 await raw.execute("SELECT * FROM item")
         current[0] = callers[1]  # the next call, on the same pooled connection
         assert await store.read(bodies) == "a-private,b-shared"
@@ -125,16 +124,15 @@ async def test_savepoint_undoes_a_refused_write_and_keeps_the_binding(sandbox):
     store, close = await opened(sandbox, binding())
     try:
         async def work(tx):
-            await tx.execute(INSERT, ("s1", "human:a", "before"))
+            await tx.execute(INSERT, "s1", "human:a", "before")
             with pytest.raises(Exception) as refused:
                 async with tx.savepoint():
-                    await tx.execute(INSERT, ("s1", "human:a", "undone"))
-                    await tx.execute(INSERT, ("s1", "human:b", "forged"))
+                    await tx.execute(INSERT, "s1", "human:a", "undone")
+                    await tx.execute(INSERT, "s1", "human:b", "forged")
             assert is_insufficient_privilege(refused.value)
-            cursor = await tx.query("SELECT current_user::text")
-            assert (await cursor.fetchone())[0] == sandbox.roles.strict_write
+            assert await tx.fetchval("SELECT current_user::text") == sandbox.roles.strict_write
             async with tx.savepoint():
-                await tx.execute(INSERT, ("s1", "human:a", "kept"))
+                await tx.execute(INSERT, "s1", "human:a", "kept")
 
         await store.write(work)
         assert await store.read(bodies) == "a-private,b-shared,before,kept"
@@ -142,16 +140,14 @@ async def test_savepoint_undoes_a_refused_write_and_keeps_the_binding(sandbox):
         await close()
 
 
-async def test_pipeline_runs_under_the_binding_in_one_round_trip(sandbox):
+async def test_executemany_writes_under_the_binding_and_one_refused_row_undoes_all(sandbox):
     store, close = await opened(sandbox, binding())
     try:
-        async def counts(tx):
-            async with tx.pipeline():
-                everything = await tx.query("SELECT count(*) FROM item")
-                theirs = await tx.query("SELECT count(*) FROM item WHERE principal = %s", ("human:b",))
-            return (await everything.fetchone())[0], (await theirs.fetchone())[0]
-
-        assert await store.read(counts) == (2, 1)
+        await store.write(lambda tx: tx.executemany(INSERT, [("s1", "human:a", "one"), ("s1", "human:a", "two")]))
+        with pytest.raises(Exception) as refused:
+            await store.write(lambda tx: tx.executemany(INSERT, [("s1", "human:a", "three"), ("s1", "human:b", "forged")]))
+        assert is_insufficient_privilege(refused.value)
+        assert await store.read(bodies) == "a-private,b-shared,one,two"
     finally:
         await close()
 
@@ -163,14 +159,12 @@ async def test_retry_runs_a_serialization_failure_again(sandbox):
         async def append(tx):
             nonlocal attempts
             attempts += 1
-            cursor = await tx.query("SELECT body FROM item WHERE body LIKE 'a-private%'")
-            body = (await cursor.fetchone())[0]
+            body = await tx.fetchval("SELECT body FROM item WHERE body LIKE 'a-private%'")
             if attempts == 1:  # another session changes the row and commits
                 await sandbox.execute("UPDATE item SET body = body || '+other' WHERE body LIKE 'a-private%'")
-            cursor = await tx.execute(
-                "UPDATE item SET body = %s WHERE principal = 'human:a' AND scope = 's1' RETURNING body", (body + "+mine",)
+            return await tx.fetchval(
+                "UPDATE item SET body = $1 WHERE principal = 'human:a' AND scope = 's1' RETURNING body", body + "+mine"
             )
-            return (await cursor.fetchone())[0]
 
         assert await retry(RetryPolicy(max_attempts=3), lambda: store.write(append)) == "a-private+other+mine"
         assert attempts == 2
@@ -187,36 +181,32 @@ async def test_transaction_control_and_nesting_are_refused_and_the_transaction_s
     store, close = await opened(sandbox, binding(), reject_nested=True)
     try:
         async def work(tx):
-            await tx.execute(INSERT, ("s1", "human:a", "kept"))
+            await tx.execute(INSERT, "s1", "human:a", "kept")
             for statement in ("COMMIT", "ROLLBACK", "RESET ROLE", f"SET LOCAL ROLE {sandbox.roles.privileged_write}", "SAVEPOINT mine"):
                 with pytest.raises(TransactionControlError):
                     await tx.execute(statement)
-            cursor = await tx.query("SELECT current_user::text")
-            assert (await cursor.fetchone())[0] == sandbox.roles.strict_write
+            assert await tx.fetchval("SELECT current_user::text") == sandbox.roles.strict_write
             with pytest.raises(NestedTransactionError):
                 await store.read(bodies)
 
         await store.write(work)
         assert await store.read(bodies) == "a-private,b-shared,kept"
         with pytest.raises(Exception) as duplicate:
-            await store.write(lambda tx: tx.execute(INSERT, ("s1", "human:a", "kept")))
+            await store.write(lambda tx: tx.execute(INSERT, "s1", "human:a", "kept"))
         assert is_unique_violation(duplicate.value) and is_unique_violation(duplicate.value, "item_body_key")
 
         # A callback that swallows a failed statement did not commit anything.
         async def swallowing(tx):
-            await tx.execute(INSERT, ("s1", "human:a", "lost"))
-            with contextlib.suppress(psycopg.errors.UniqueViolation):
-                await tx.execute(INSERT, ("s1", "human:a", "kept"))
+            await tx.execute(INSERT, "s1", "human:a", "lost")
+            with contextlib.suppress(asyncpg.UniqueViolationError):
+                await tx.execute(INSERT, "s1", "human:a", "kept")
             return "looked fine"
 
         with pytest.raises(TransactionAbortedError):
             await store.write(swallowing)
-        # Two statements in one string are both read; a composed query is too.
+        # Two statements in one string are both read.
         with pytest.raises(TransactionControlError):
             await store.write(lambda tx: tx.execute("UPDATE item SET body = body; COMMIT"))
-        composed = psycopg.sql.SQL("SELECT count(*) FROM {}").format(psycopg.sql.Identifier("item"))
-        cursor_row = await store.read(lambda tx: tx.query(composed))
-        assert cursor_row.rowcount == 1
         assert await store.read(bodies) == "a-private,b-shared,kept"
     finally:
         await close()
@@ -228,8 +218,8 @@ async def test_a_callback_past_its_deadline_or_cancelled_returns_a_usable_connec
     )
     try:
         async def slow(tx):
-            await tx.execute(INSERT, ("s1", "human:a", "abandoned"))
-            await tx.query("SELECT pg_sleep(5)")
+            await tx.execute(INSERT, "s1", "human:a", "abandoned")
+            await tx.fetch("SELECT pg_sleep(5)")
 
         with pytest.raises(TimeoutError):
             await store.write(slow)
@@ -272,3 +262,68 @@ async def test_verify_roles_finds_what_a_login_cannot_assume(sandbox):
             await store.verify_roles()
     finally:
         await close()
+
+
+async def test_verify_roles_refuses_one_login_behind_both_pools(sandbox):
+    pools = [await asyncpg.create_pool(sandbox.read_write, min_size=1, max_size=1) for _ in range(2)]
+    try:
+        from codefly_postgres import Store
+
+        store = Store(pools[0], pools[1], binding, Roles(strict_write=sandbox.roles.strict_write))
+        with pytest.raises(ModeNotGrantedError, match="the same login"):
+            await store.verify_roles()
+    finally:
+        for pool in pools:
+            await pool.close()
+
+
+async def test_maintenance_crosses_partitions_as_its_role_and_carries_no_identity(sandbox):
+    maintenance, close = await open_maintenance(sandbox.maintenance, sandbox.maintenance_role, max_size=1)
+    try:
+        assert await maintenance.read(bodies) == "a-in-s2,a-in-t2,a-private,b-private,b-shared"
+
+        async def who(tx):
+            return await tx.fetchval(
+                "SELECT concat_ws('|', current_user, session_user, current_setting('codefly.current_tenant_id'),"
+                " current_setting('codefly.current_principal'), current_setting('codefly.current_scopes'))"
+            )
+
+        assert await maintenance.write(who) == f"{sandbox.maintenance_role}|{sandbox.prefix}_job|||"
+        assert await maintenance.write(lambda tx: tx.execute("DELETE FROM item WHERE tenant = 't2'")) == "DELETE 1"
+        with pytest.raises(Exception) as refused:  # the role holds what it was granted, and no more
+            await maintenance.write(lambda tx: tx.execute("UPDATE item SET tenant = 't1'"))
+        assert is_insufficient_privilege(refused.value)
+        # Between transactions the pooled connection is the bare login, which reads nothing.
+        async with maintenance._pool.acquire() as raw:
+            with pytest.raises(asyncpg.InsufficientPrivilegeError):
+                await raw.execute("SELECT * FROM item")
+    finally:
+        await close()
+    assert await sandbox.bodies() == "a-in-s2,a-private,b-private,b-shared"
+
+
+async def test_maintenance_refuses_a_login_or_a_role_that_could_set_row_security_aside(sandbox):
+    refused = (
+        (sandbox.admin, sandbox.maintenance_role),  # a superuser behind the role
+        (sandbox.maintenance, f"{sandbox.prefix}_strict_write"),  # a role this login was not granted
+        (sandbox.maintenance, f"{sandbox.prefix}_missing"),
+    )
+    for connection, role in refused:
+        pool = await asyncpg.create_pool(connection, min_size=1, max_size=1)
+        try:
+            ran = []
+            with pytest.raises(MaintenanceNotQualifiedError):
+                await Maintenance(pool, role).read(lambda tx: ran.append(tx))
+            assert not ran, role
+        finally:
+            await pool.close()
+    # A role that can log in is no application role, even when it may be assumed.
+    await sandbox.execute(f"GRANT {sandbox.prefix}_rw TO {sandbox.prefix}_job WITH INHERIT FALSE, SET TRUE")
+    pool = await asyncpg.create_pool(sandbox.maintenance, min_size=1, max_size=1)
+    try:
+        with pytest.raises(MaintenanceNotQualifiedError):
+            await Maintenance(pool, f"{sandbox.prefix}_rw").read(bodies)
+    finally:
+        await pool.close()
+    with pytest.raises(ValueError):
+        await open_maintenance(sandbox.maintenance + ("&" if "?" in sandbox.maintenance else "?") + "role=x", sandbox.maintenance_role)

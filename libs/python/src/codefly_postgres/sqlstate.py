@@ -3,14 +3,14 @@
 
 from __future__ import annotations
 
-import psycopg
+import asyncpg
 
 
-def _reported(err: BaseException | None, seen: set[int] | None = None) -> psycopg.Error | None:
+def _reported(err: BaseException | None, seen: set[int] | None = None) -> asyncpg.PostgresError | None:
     seen = set() if seen is None else seen
     while err is not None and id(err) not in seen:
         seen.add(id(err))
-        if isinstance(err, psycopg.Error) and err.sqlstate:
+        if isinstance(err, asyncpg.PostgresError) and err.sqlstate:
             return err
         if isinstance(err, BaseExceptionGroup):
             for inner in err.exceptions:
@@ -30,7 +30,7 @@ def sqlstate(err: BaseException | None) -> str:
 
 def _violated(err, state: str, constraint: str | None) -> bool:
     reported = _reported(err)
-    return bool(reported) and reported.sqlstate == state and (not constraint or reported.diag.constraint_name == constraint)
+    return bool(reported) and reported.sqlstate == state and (not constraint or getattr(reported, "constraint_name", None) == constraint)
 
 
 def is_unique_violation(err: BaseException | None, constraint: str | None = None) -> bool:
@@ -47,7 +47,7 @@ def is_check_violation(err: BaseException | None, constraint: str | None = None)
 
 def is_not_null_violation(err: BaseException | None, column: str | None = None) -> bool:
     reported = _reported(err)
-    return bool(reported) and reported.sqlstate == "23502" and (not column or reported.diag.column_name == column)
+    return bool(reported) and reported.sqlstate == "23502" and (not column or getattr(reported, "column_name", None) == column)
 
 
 def is_serialization_failure(err: BaseException | None) -> bool:

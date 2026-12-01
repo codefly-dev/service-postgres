@@ -1,5 +1,5 @@
-"""Refuse, before it is sent, a statement that would end the scoped transaction
-or change its role.
+"""Refuse, before it is sent, a statement that would end the scoped transaction,
+change its role, or leave a temporary table on the pooled connection.
 
 It catches the mistake, by the leading keywords of each statement in the
 string. It is not a sandbox: ``set_config``, a quoted ``"role"`` or a function
@@ -7,10 +7,13 @@ that does any of this is not seen, and what such SQL can reach is fenced by the
 login's role memberships alone.
 """
 
+import re
+
 from .errors import TransactionControlError
 
 _ALWAYS = {"BEGIN", "START", "COMMIT", "END", "ROLLBACK", "ABORT", "SAVEPOINT", "RELEASE", "DISCARD"}
 _SPACE = " \t\r\n\f\v;"
+_ON_COMMIT_DROP = re.compile(r"\bON\s+COMMIT\s+DROP\b", re.IGNORECASE)
 
 
 def check_statement(sql: str) -> None:
@@ -31,7 +34,11 @@ def _statement_starts(sql: str) -> list[int]:
             starts.append(position)
         elif character in "'\"":
             # E'...' is the one constant in which a backslash escapes a quote.
-            escapes = character == "'" and position > 0 and sql[position - 1] in "Ee"
+            # An e that ends a name (name'...') does not make one.
+            escapes = (
+                character == "'" and position > 0 and sql[position - 1] in "Ee"
+                and (position < 2 or not _is_word(sql[position - 2]))
+            )
             position += 1
             while position < len(sql):
                 if escapes and sql[position] == "\\":
@@ -80,6 +87,15 @@ def _check_leading_keywords(sql: str) -> None:
         refused = target[0] == "ROLE" or (target[0] == "SESSION" and target[1] == "AUTHORIZATION")
     elif words[0] == "RESET":
         refused = words[1] in ("ROLE", "ALL") or (words[1] == "SESSION" and words[2] == "AUTHORIZATION")
+    if words[0] == "CREATE":
+        kind = words[2:] if words[1] in ("GLOBAL", "LOCAL") else words[1:]
+        if kind[0] in ("TEMP", "TEMPORARY") and kind[1] == "TABLE" and not _ON_COMMIT_DROP.search(sql):
+            # A temporary table outlives the transaction on its connection,
+            # and the next caller of that connection can read it.
+            raise TransactionControlError(
+                "a temporary table in a scoped transaction must be created ON COMMIT DROP: "
+                "it would stay on the pooled connection for the next caller"
+            )
     if refused:
         raise TransactionControlError(
             "a scoped transaction does not accept transaction-control or role-changing statements: "

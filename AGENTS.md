@@ -137,7 +137,7 @@ variables only the qualify script supplies.
 | `hotreload.go` | forward-only migration reload |
 | `templates/` | everything embedded into the binary; `factory/` is what `Create` scaffolds |
 | `libs/go` | **separate module**: the Go client library, no core, no parent |
-| `libs/python` | the Python client library: the bound transaction of `libs/go`, on psycopg 3 |
+| `libs/python` | the Python client library: the bound transaction of `libs/go`, on asyncpg |
 | `cmd/managed-bootstrap` | the explicit migration-owner command |
 | `contracts/workload-attachment` | the sealed attachment envelope (one schema, v1) |
 
