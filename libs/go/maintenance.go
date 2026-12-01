@@ -11,7 +11,7 @@ import (
 )
 
 // WithReadIsolation selects the snapshot semantics of read transactions only.
-// Writer isolation remains unchanged; applications retain their locking rules.
+// Writer isolation is WithWriteIsolation's.
 func WithReadIsolation(level pgx.TxIsoLevel) Option {
 	return func(c *config) error {
 		switch level {
@@ -20,6 +20,22 @@ func WithReadIsolation(level pgx.TxIsoLevel) Option {
 			return nil
 		default:
 			return errors.New("unsupported Postgres read isolation")
+		}
+	}
+}
+
+// WithWriteIsolation selects the isolation of write transactions; without it
+// they run at the database's default, normally READ COMMITTED. Under
+// RepeatableRead or Serializable a write that loses to a concurrent one fails
+// with SQLSTATE 40001 instead of waiting: run those writes under Retry.
+func WithWriteIsolation(level pgx.TxIsoLevel) Option {
+	return func(c *config) error {
+		switch level {
+		case pgx.ReadCommitted, pgx.RepeatableRead, pgx.Serializable:
+			c.writeIsolation = level
+			return nil
+		default:
+			return errors.New("unsupported Postgres write isolation")
 		}
 	}
 }
@@ -128,12 +144,12 @@ func (m *Maintenance) Reader(ctx context.Context) (*Reader, error) {
 	if m == nil || m.backend == nil || ctx == nil {
 		return nil, ErrUnauthenticated
 	}
-	return &Reader{beginner: m.backend, scope: m.scope(), operationTimeout: m.config.operationTimeout, isolation: m.config.readIsolation}, nil
+	return &Reader{plan: m.config.plan(m, "maintenance", m.backend, m.scope(), m.config.readIsolation)}, nil
 }
 
 func (m *Maintenance) Writer(ctx context.Context) (*Writer, error) {
 	if m == nil || m.backend == nil || ctx == nil {
 		return nil, ErrUnauthorized
 	}
-	return &Writer{beginner: m.backend, scope: m.scope(), operationTimeout: m.config.operationTimeout}, nil
+	return &Writer{plan: m.config.plan(m, "maintenance", m.backend, m.scope(), m.config.writeIsolation)}, nil
 }

@@ -450,6 +450,17 @@ type fakeTransaction struct {
 	committed     bool
 	commitError   error
 	rollbackCalls int
+	rollbackError error
+	// What the rollback's context was when it was called.
+	rollbackCtxErr     error
+	rollbackCtxBounded bool
+	batches            []*pgx.Batch
+	onExec             func(statement string) error
+}
+
+func (t *fakeTransaction) SendBatch(_ context.Context, batch *pgx.Batch) pgx.BatchResults {
+	t.batches = append(t.batches, batch)
+	return nil
 }
 
 func (t *fakeTransaction) Query(context.Context, string, ...any) (pgx.Rows, error) {
@@ -462,6 +473,11 @@ func (t *fakeTransaction) QueryRow(context.Context, string, ...any) pgx.Row {
 
 func (t *fakeTransaction) Exec(_ context.Context, statement string, arguments ...any) (pgconn.CommandTag, error) {
 	t.executions = append(t.executions, execution{statement: statement, arguments: arguments})
+	if t.onExec != nil {
+		if err := t.onExec(statement); err != nil {
+			return pgconn.CommandTag{}, err
+		}
+	}
 	return pgconn.CommandTag{}, t.execError
 }
 
@@ -486,7 +502,9 @@ func (t *fakeTransaction) Commit(context.Context) error {
 	return t.commitError
 }
 
-func (t *fakeTransaction) Rollback(context.Context) error {
+func (t *fakeTransaction) Rollback(ctx context.Context) error {
 	t.rollbackCalls++
-	return nil
+	t.rollbackCtxErr = ctx.Err()
+	_, t.rollbackCtxBounded = ctx.Deadline()
+	return t.rollbackError
 }
