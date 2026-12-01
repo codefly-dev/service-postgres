@@ -17,19 +17,19 @@ import contextlib
 import contextvars
 import inspect
 import json
-import re
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any, Protocol, TypeVar
 
-import psycopg
-import psycopg.sql
-from psycopg.conninfo import conninfo_to_dict
-from psycopg_pool import AsyncConnectionPool
+import re
+from urllib.parse import parse_qs, unquote, urlsplit
+
+import asyncpg
 
 from .binding import Access, Binding, Roles, normalize_binding
 from .errors import (
+    MaintenanceNotQualifiedError,
     ModeNotGrantedError,
     NestedTransactionError,
     NoBindingError,
@@ -113,7 +113,8 @@ class TransactionTracer(Protocol):
 
 
 class ReadTx:
-    """One bound, read-only transaction. It lives for the callback."""
+    """One bound, read-only transaction. It lives for the callback. Its methods
+    are asyncpg's: ``$1`` parameters passed positionally, ``Record`` rows."""
 
     def __init__(self, connection: Any, partition_setting: str) -> None:
         self._connection = connection
@@ -126,30 +127,36 @@ class ReadTx:
             raise TransactionClosedError("this transaction has ended; its connection is back in the pool")
         return self._connection
 
-    async def query(self, sql: Any, params: Any = None, *, row_factory: Any = None):
-        """Send one statement and return its cursor (``fetchall``, ``fetchone``,
-        ``rowcount``). sql is a string or a ``psycopg.sql`` composition."""
-        connection = self._open_connection()
-        if isinstance(sql, psycopg.sql.Composable):
-            sql = sql.as_string(connection)
-        elif isinstance(sql, bytes):
-            sql = sql.decode()
+    async def fetch(self, sql: str, *args: Any) -> list[Any]:
+        """Send one statement and return its rows."""
         check_statement(sql)
-        cursor = connection.cursor(row_factory=row_factory) if row_factory else connection.cursor()
-        return await cursor.execute(sql, params)
+        return await self._open_connection().fetch(sql, *args)
 
-    def pipeline(self):
-        """Send the statements issued inside ``async with tx.pipeline():`` in
-        one round trip. Their cursors are readable once the block exits."""
-        return self._open_connection().pipeline()
+    async def fetchrow(self, sql: str, *args: Any) -> Any:
+        """Send one statement and return its first row, or None."""
+        check_statement(sql)
+        return await self._open_connection().fetchrow(sql, *args)
+
+    async def fetchval(self, sql: str, *args: Any, column: int = 0) -> Any:
+        """Send one statement and return one column of its first row, or None."""
+        check_statement(sql)
+        return await self._open_connection().fetchval(sql, *args, column=column)
 
 
 class WriteTx(ReadTx):
     """One bound, read-write transaction. A writer may query to enforce
     invariants; what it reads is what its write role reads."""
 
-    async def execute(self, sql: str, params: Any = None):
-        return await self.query(sql, params)
+    async def execute(self, sql: str, *args: Any) -> str:
+        """Send one statement and return its command tag (``"UPDATE 3"``)."""
+        check_statement(sql)
+        return await self._open_connection().execute(sql, *args)
+
+    async def executemany(self, sql: str, args: Any) -> None:
+        """Send one statement once per argument tuple, in one round trip. The
+        server runs them in order; the first failure aborts the transaction."""
+        check_statement(sql)
+        await self._open_connection().executemany(sql, args)
 
     @contextlib.asynccontextmanager
     async def savepoint(self) -> AsyncIterator[None]:
@@ -182,8 +189,8 @@ class WriteTx(ReadTx):
             raise ValueError("a scoped advisory lock requires a namespace")
         await self._open_connection().execute(
             "SELECT pg_advisory_xact_lock(hashtextextended(jsonb_build_array("
-            "NULLIF(current_setting(%s, true), ''), %s::text, %s::jsonb)::text, 0))",
-            (self._partition_setting, namespace, json.dumps(list(components)) if components else "null"),
+            "NULLIF(current_setting($1::text, true), ''), $2::text, $3::jsonb)::text, 0))",
+            self._partition_setting, namespace, json.dumps(list(components)) if components else "null",
         )
 
 
@@ -193,7 +200,9 @@ class _Plan:
     access: str
     role: str
     isolation: str
-    settings: tuple[Any, ...]
+    bind: Callable[[Any], Awaitable[None]]
+    partition_setting: str
+    boundary: str = "store"
 
 
 @dataclass(frozen=True)
@@ -220,7 +229,7 @@ _capability: contextvars.ContextVar[Capability | None] = contextvars.ContextVar(
 
 @dataclass(eq=False)
 class _OpenTransaction:
-    store: "Store"
+    owner: Any  # the Store or the Maintenance
     # Set when the callback returns: a task it started and that outlives it
     # copied the context, and no longer runs inside an open transaction.
     ended: bool = False
@@ -231,9 +240,9 @@ _open: contextvars.ContextVar[tuple[_OpenTransaction, ...]] = contextvars.Contex
 
 class Store:
     """Build one per process, at the composition root, from the reader's and
-    the writer's pool. Both pools must be opened with ``autocommit=True``
-    (``open_store`` does): the Store sends BEGIN, COMMIT and ROLLBACK itself.
-    The caller owns the pools' lifecycle and that their logins hold no table
+    the writer's asyncpg pool. The Store sends BEGIN, COMMIT and ROLLBACK
+    itself. The caller owns the pools' lifecycle, that they are two different
+    logins (``verify_roles`` checks it) and that those logins hold no table
     privilege of their own."""
 
     def __init__(
@@ -271,13 +280,13 @@ class Store:
         return its value. The transaction assumes the read role of the
         Binding's mode, whatever its access."""
         binding = await self._bind()
-        return await self._run(self._read_plan(binding), fn, ReadTx)
+        return await _run(self, self._read_plan(binding), fn, ReadTx)
 
     async def write(self, fn: Callable[[WriteTx], Awaitable[T]]) -> T:
         """Run fn in one read-write transaction bound to the call's Binding and
         return its value once it committed. A READ binding is ReadOnlyError."""
         binding = await self._bind()
-        return await self._run(self._write_plan(binding), fn, WriteTx)
+        return await _run(self, self._write_plan(binding), fn, WriteTx)
 
     def capability(self, binding: Binding) -> Capability:
         """Validate binding and return it as an opaque capability of this
@@ -291,30 +300,34 @@ class Store:
         return Capability(self, normalized)
 
     async def verify_roles(self) -> None:
-        """Check, against the database, that each pool's login can assume the
-        roles this Store names for it. Each is assumed in a transaction that is
-        rolled back, exactly as a bound transaction does. Call it at startup or
-        from a readiness probe: a role that was renamed, never created or never
-        granted is found there, as ModeNotGrantedError naming the pool and the
-        role. It proves the logins hold enough, not that they hold no more."""
+        """Check, against the database, that the two pools are two different
+        logins and that each can assume the roles this Store names for it.
+        Each role is assumed in a transaction that is rolled back, exactly as a
+        bound transaction does. Call it at startup or from a readiness probe:
+        a role that was renamed, never created or never granted is found
+        there, as ModeNotGrantedError naming the pool and the role. It proves
+        the logins hold enough, not that they hold no more."""
         refused: list[str] = []
+        logins: list[str] = []
         async with _deadline(self._operation_timeout):
             for name, pool, roles in (
                 ("reader", self._reader, (self._roles.strict_read, self._roles.privileged_read)),
                 ("writer", self._writer, (self._roles.strict_write, self._roles.privileged_write)),
             ):
-                for role in filter(None, roles):
-                    async with pool.connection() as connection:
-                        _require_autocommit(connection)
-                        await connection.execute("BEGIN READ ONLY")
+                async with pool.acquire() as connection:
+                    logins.append(await connection.fetchval("SELECT session_user::text"))
+                    for role in filter(None, roles):
                         try:
-                            await connection.execute("SELECT set_config('role', %s, true)", (role,))
-                        except psycopg.Error as err:
-                            if err.sqlstate not in ("42501", "22023"):
+                            await connection.execute("BEGIN READ ONLY")
+                            await connection.execute("SELECT set_config('role', $1, true)", role)
+                        except asyncpg.PostgresError as err:
+                            if err.sqlstate not in ROLE_REFUSED:
                                 raise
                             refused.append(f"the {name} login and role {role!r}: {err}")
                         finally:
                             await _rollback(connection)
+        if logins[0] == logins[1]:
+            refused.append("the reader and the writer pool are the same login")
         if refused:
             raise ModeNotGrantedError("; ".join(refused))
 
@@ -336,7 +349,7 @@ class Store:
         role = self._roles.read(binding.mode)
         if not role:
             raise ModeNotGrantedError("this store names no read role for the binding's mode")
-        return _Plan(self._reader, "read", role, self._read_isolation, self._bound(binding, role, ()))
+        return self._plan(self._reader, "read", role, self._read_isolation, self._bound(binding, role, ()))
 
     def _write_plan(self, binding: Binding) -> _Plan:
         if binding.access is not Access.READ_WRITE:
@@ -344,7 +357,13 @@ class Store:
         role = self._roles.write(binding.write_mode)
         if not role:
             raise ModeNotGrantedError("this store names no write role for the binding's write mode")
-        return _Plan(self._writer, "write", role, self._write_isolation, self._bound(binding, role, binding.write_reach))
+        return self._plan(self._writer, "write", role, self._write_isolation, self._bound(binding, role, binding.write_reach))
+
+    def _plan(self, pool: Any, access: str, role: str, isolation: str, settings: tuple[Any, ...]) -> _Plan:
+        async def bind(connection: Any) -> None:
+            await _install_binding(connection, settings)
+
+        return _Plan(pool, access, role, isolation, bind, self._settings.partition)
 
     def _bound(self, binding: Binding, role: str, write_reach: tuple[str, ...]) -> tuple[Any, ...]:
         settings = self._settings
@@ -361,76 +380,89 @@ class Store:
             settings.write_reach, ",".join(write_reach),
         )
 
-    async def _run(self, plan: _Plan, fn: Callable[[Any], Awaitable[T]], tx_type: type) -> T:
-        if not callable(fn):
-            raise ValueError("a transaction callback is required")
-        nested = any(entry.store is self and not entry.ended for entry in _open.get())
-        if nested and self._reject_nested:
-            raise NestedTransactionError(
-                "a transaction of this store is already open on this call; pass its ReadTx or WriteTx instead of opening another"
-            )
-        result = TransactionResult(TransactionInfo(plan.access, plan.role, plan.isolation, attempt_var.get(), nested))
-        if self._tracer is not None:
-            self._tracer.transaction_start(result.info)
-        started = time.monotonic()
-        try:
-            async with _deadline(self._operation_timeout):
-                return await self._execute(plan, fn, tx_type, result)
-        except BaseException as err:
-            result.error = err
-            raise
-        finally:
-            result.total = time.monotonic() - started
-            if self._tracer is not None:
-                self._tracer.transaction_end(result)
 
-    async def _execute(self, plan: _Plan, fn, tx_type: type, result: TransactionResult):
-        mark = time.monotonic()
-        async with plan.pool.connection() as connection:
-            _require_autocommit(connection)
-            begin = "BEGIN READ ONLY" if plan.access == "read" else "BEGIN READ WRITE"
-            if plan.isolation:
-                begin += " ISOLATION LEVEL " + plan.isolation.upper()
+async def _run(owner: Any, plan: _Plan, fn: Callable[[Any], Awaitable[T]], tx_type: type) -> T:
+    """One transaction of owner, a Store or a Maintenance: the nesting guard,
+    the tracer, the deadline."""
+    if not callable(fn):
+        raise ValueError("a transaction callback is required")
+    nested = any(entry.owner is owner and not entry.ended for entry in _open.get())
+    if nested and owner._reject_nested:
+        raise NestedTransactionError(
+            "a transaction of this store is already open on this call; pass its ReadTx or WriteTx instead of opening another"
+        )
+    info = TransactionInfo(plan.access, plan.role, plan.isolation, attempt_var.get(), nested, plan.boundary)
+    result = TransactionResult(info)
+    tracer = owner._tracer
+    if tracer is not None:
+        tracer.transaction_start(info)
+    started = time.monotonic()
+    try:
+        async with _deadline(owner._operation_timeout):
+            return await _execute(owner, plan, fn, tx_type, result)
+    except BaseException as err:
+        result.error = err
+        raise
+    finally:
+        result.total = time.monotonic() - started
+        if tracer is not None:
+            tracer.transaction_end(result)
+
+
+async def _execute(owner: Any, plan: _Plan, fn, tx_type: type, result: TransactionResult):
+    mark = time.monotonic()
+    async with plan.pool.acquire() as connection:
+        begin = "BEGIN READ ONLY" if plan.access == "read" else "BEGIN READ WRITE"
+        if plan.isolation:
+            begin += " ISOLATION LEVEL " + plan.isolation.upper()
+        try:
+            # Inside the try: a deadline or a cancellation that lands on BEGIN
+            # still gets its ROLLBACK from here, not from the pool's reset.
             await connection.execute(begin)
             result.begin = time.monotonic() - mark
-            try:
-                mark = time.monotonic()
-                await _install_binding(connection, plan.settings)
-                result.bind = time.monotonic() - mark
-                mark = time.monotonic()
-                entry = _OpenTransaction(self)
-                token = _open.set(_open.get() + (entry,))
-                tx = tx_type(connection, self._settings.partition)
-                try:
-                    value = await fn(tx)
-                finally:
-                    # The handle dies with the callback: a task that kept it
-                    # must not reach a connection that now serves someone else.
-                    tx._closed = entry.ended = True
-                    _open.reset(token)
-                    result.work = time.monotonic() - mark
-            except BaseException as err:
-                if (undo := await _rollback(connection)) is not None:
-                    err.add_note(f"the rollback also failed: {undo!r}")
-                raise
             mark = time.monotonic()
+            await plan.bind(connection)
+            result.bind = time.monotonic() - mark
+            mark = time.monotonic()
+            entry = _OpenTransaction(owner)
+            token = _open.set(_open.get() + (entry,))
+            tx = tx_type(connection, plan.partition_setting)
             try:
-                committed = await connection.execute("COMMIT")
-            except BaseException:
-                # The commit did not come back: whether it happened is unknown,
-                # and this connection is not reused to find out.
-                await _rollback(connection)
-                raise
+                value = await fn(tx)
             finally:
-                result.commit = time.monotonic() - mark
-            # In a transaction a failed statement aborted, COMMIT is answered
-            # with ROLLBACK and no error.
-            if committed.statusmessage != "COMMIT":
-                raise TransactionAbortedError(
-                    "a statement failed and the callback returned normally: the transaction was rolled back"
-                )
-            result.committed = True
-            return value
+                # The handle dies with the callback: a task that kept it
+                # must not reach a connection that now serves someone else.
+                tx._closed = entry.ended = True
+                _open.reset(token)
+                result.work = time.monotonic() - mark
+        except BaseException as err:
+            if (undo := await _rollback(connection)) is not None:
+                err.add_note(f"the rollback also failed: {undo!r}")
+            raise
+        mark = time.monotonic()
+        try:
+            tag = await connection.execute("COMMIT")
+        except BaseException:
+            # The commit did not come back: whether it happened is unknown.
+            # The connection is rolled back before it is pooled again, and
+            # terminated when that fails too.
+            await _rollback(connection)
+            raise
+        finally:
+            result.commit = time.monotonic() - mark
+        # In a transaction a failed statement aborted, COMMIT is answered
+        # with ROLLBACK and no error.
+        if tag != "COMMIT":
+            raise TransactionAbortedError(
+                "a statement failed and the callback returned normally: the transaction was rolled back"
+            )
+        result.committed = True
+        return value
+
+
+# 42501: the login is not a member of the role with SET. 22023: there is no
+# such role. Either way it is not this login's to assume.
+ROLE_REFUSED = ("42501", "22023")
 
 
 async def _install_binding(connection: Any, settings: tuple[Any, ...]) -> None:
@@ -439,15 +471,13 @@ async def _install_binding(connection: Any, settings: tuple[Any, ...]) -> None:
     parameter."""
     try:
         await connection.execute(
-            "SELECT set_config(%s, %s, true), set_config(%s, %s, true), set_config(%s, %s, true), "
-            "set_config(%s, %s, true), set_config(%s, %s, true), set_config('role', %s, true), "
-            "set_config(%s, %s, true)",
-            settings,
+            "SELECT set_config($1, $2, true), set_config($3, $4, true), set_config($5, $6, true), "
+            "set_config($7, $8, true), set_config($9, $10, true), set_config('role', $11, true), "
+            "set_config($12, $13, true)",
+            *settings,
         )
-    except psycopg.Error as err:
-        # 42501: the login is not a member of the role with SET. 22023: there
-        # is no such role. Either way it is not this login's to assume.
-        if err.sqlstate in ("42501", "22023"):
+    except asyncpg.PostgresError as err:
+        if err.sqlstate in ROLE_REFUSED:
             raise ModeNotGrantedError(f"this login may not assume the mode's role: {err}") from err
         raise
 
@@ -455,25 +485,16 @@ async def _install_binding(connection: Any, settings: tuple[Any, ...]) -> None:
 async def _rollback(connection: Any) -> BaseException | None:
     """Roll back shielded from the caller's cancellation and deadline, so a
     callback that gave up still returns a usable connection to the pool. A
-    connection whose rollback fails is closed, and the pool discards it."""
+    connection whose rollback fails is terminated, and the pool discards it."""
     try:
-        await asyncio.wait_for(asyncio.shield(_send_rollback(connection)), ROLLBACK_TIMEOUT)
+        await asyncio.wait_for(asyncio.shield(connection.execute("ROLLBACK")), ROLLBACK_TIMEOUT)
         return None
     except BaseException as err:
         with contextlib.suppress(BaseException):
-            await asyncio.wait_for(asyncio.shield(connection.close()), ROLLBACK_TIMEOUT)
+            connection.terminate()
         if isinstance(err, asyncio.CancelledError):
             raise  # a cancellation that arrives during the rollback is still one
         return err
-
-
-async def _send_rollback(connection: Any) -> None:
-    await connection.execute("ROLLBACK")
-
-
-def _require_autocommit(connection: Any) -> None:
-    if not connection.autocommit:
-        raise RuntimeError("a Store's pools must be opened with autocommit=True: the Store sends BEGIN and COMMIT itself")
 
 
 @contextlib.asynccontextmanager
@@ -485,6 +506,37 @@ async def _deadline(seconds: float | None) -> AsyncIterator[None]:
             yield
 
 
+def _login(dsn: str, pool_options: dict[str, Any]) -> str | None:
+    """The login a connection names, refusing one that selects a startup role:
+    a login that starts as a mode role holds that role's privileges with
+    nothing bound. asyncpg sends every DSN parameter it does not know as a
+    server setting, so ``?role=`` is one too."""
+    parts = urlsplit(dsn)
+    if parts.scheme not in ("postgres", "postgresql"):
+        raise ValueError("a Postgres store connection must be a postgres:// or postgresql:// URL")
+    query = {key.lower(): values[-1] for key, values in parse_qs(parts.query).items()}
+    settings = {str(key).lower() for key in (pool_options.get("server_settings") or {})}
+    options = f"{query.get('options', '')} {(pool_options.get('server_settings') or {}).get('options', '')}"
+    # A backslash escapes inside options, so r\ole is role to the server.
+    if "\\" in options:
+        raise ValueError("a Postgres store connection must not use a backslash in its options")
+    if "role" in query or "role" in settings or re.search(r"(?:^|\s)(?:-c\s*|--)role\s*=", options, re.IGNORECASE):
+        raise ValueError("a Postgres store connection must not select a startup role")
+    return pool_options.get("user") or (unquote(parts.username) if parts.username else None) or query.get("user")
+
+
+async def _open_pools(dsns: tuple[str, ...], min_size: int, max_size: int, pool_options: dict[str, Any]) -> list[Any]:
+    pools: list[Any] = []
+    try:
+        for dsn in dsns:
+            pools.append(await asyncpg.create_pool(dsn, min_size=min_size, max_size=max_size, **pool_options))
+    except BaseException:
+        for pool in pools:
+            await pool.close()
+        raise
+    return pools
+
+
 async def open_store(
     read_only_connection: str,
     read_write_connection: str,
@@ -493,36 +545,29 @@ async def open_store(
     *,
     min_size: int = 1,
     max_size: int = 10,
+    pool_options: dict[str, Any] | None = None,
     **options: Any,
 ) -> tuple[Store, Callable[[], Awaitable[None]]]:
-    """Open the reader's and the writer's pool and return the Store with the
-    coroutine function that closes both. The two connections must be two
-    different logins, and neither may select a startup role: a login that
-    starts as a mode role holds that role's privileges with nothing bound."""
+    """Open the reader's and the writer's asyncpg pool and return the Store
+    with the coroutine function that closes both. The two connections must be
+    two different logins, and neither may select a startup role.
+    ``pool_options`` goes to ``asyncpg.create_pool`` for both: ``ssl``, a
+    ``password`` callable, a ``connect`` callable. A deployment whose pools
+    differ in more than their URL builds them itself and calls ``Store``."""
     roles.validate()
-    logins = []
-    for connection in (read_only_connection, read_write_connection):
-        parsed = conninfo_to_dict(connection)
-        if re.search(r"(?:^|\s)(?:-c\s*|--)role\s*=", str(parsed.get("options", "")), re.IGNORECASE):
-            raise ValueError("a Postgres store connection must not select a startup role")
-        logins.append(parsed.get("user"))
+    pool_options = dict(pool_options or {})
+    if "user" in pool_options:
+        raise ValueError("the login belongs in each connection URL: pool_options is shared by both pools")
+    logins = [_login(connection, pool_options) for connection in (read_only_connection, read_write_connection)]
     # Each must name its login: one left to PGUSER could be the other's.
     if not logins[0] or not logins[1] or logins[0] == logins[1]:
         raise ValueError("the read-only and the read-write connection must each name a login, and two different ones")
-    pools = [
-        AsyncConnectionPool(connection, min_size=min_size, max_size=max_size, kwargs={"autocommit": True}, open=False)
-        for connection in (read_only_connection, read_write_connection)
-    ]
+    # Validated before a pool is opened.
+    Store(object(), object(), binder, roles, **options)
+    pools = await _open_pools((read_only_connection, read_write_connection), min_size, max_size, pool_options)
 
     async def close() -> None:
         for pool in pools:
             await pool.close()
 
-    try:
-        store = Store(pools[0], pools[1], binder, roles, **options)
-        for pool in pools:
-            await pool.open(wait=True)
-    except BaseException:
-        await close()
-        raise
-    return store, close
+    return Store(pools[0], pools[1], binder, roles, **options), close

@@ -4,7 +4,7 @@ acquired, and what it sends."""
 import asyncio
 import contextlib
 
-import psycopg
+import asyncpg
 import pytest
 
 from codefly_postgres import (
@@ -12,6 +12,8 @@ from codefly_postgres import (
     Binding,
     Capability,
     InvalidReachError,
+    Maintenance,
+    MaintenanceNotQualifiedError,
     Mode,
     ModeNotGrantedError,
     NestedTransactionError,
@@ -46,28 +48,30 @@ ROLES = access_roles("app_x")
 
 
 class FakeConnection:
-    autocommit = True
-
     def __init__(self, pool):
         self.pool = pool
-        self.closed = False
+        self.terminated = False
 
-    async def execute(self, sql, params=None):
-        self.pool.sent.append((sql, params))
+    async def execute(self, sql, *args):
+        self.pool.sent.append((sql, args))
         for prefix, error in self.pool.failures.items():
             if sql.startswith(prefix):
                 if isinstance(error, asyncio.Event):  # hold the statement until cancelled
                     error.set()
                     await asyncio.sleep(3600)
                 raise error
-        self.statusmessage = self.pool.commit_tag if sql == "COMMIT" else "OK"
-        return self
+        return self.pool.commit_tag if sql == "COMMIT" else "OK"
 
-    def cursor(self, **_):
-        return self
+    fetch = fetchrow = execute
 
-    async def close(self):
-        self.closed = True
+    async def fetchval(self, sql, *args, column=0):
+        return await self.execute(sql, *args)
+
+    async def executemany(self, sql, args):
+        await self.execute(sql, *args)
+
+    def terminate(self):
+        self.terminated = True
 
 
 class FakePool:
@@ -75,7 +79,7 @@ class FakePool:
         self.sent, self.failures, self.acquired, self.commit_tag = [], {}, 0, "COMMIT"
 
     @contextlib.asynccontextmanager
-    async def connection(self):
+    async def acquire(self):
         self.acquired += 1
         self.last = FakeConnection(self)
         yield self.last
@@ -99,8 +103,7 @@ async def nothing(tx):
 
 
 def server_error(state):
-    error = psycopg.errors.lookup(state)()
-    return error
+    return asyncpg.PostgresError.get_message_class_for_sqlstate(state)(f"server error {state}")
 
 
 async def test_a_transaction_binds_settings_and_role_in_one_statement():
@@ -108,7 +111,7 @@ async def test_a_transaction_binds_settings_and_role_in_one_statement():
     await store.read(nothing)
     assert reader.statements()[0] == "BEGIN READ ONLY" and reader.statements()[-1] == "COMMIT"
     sql, params = reader.sent[1]
-    assert sql.count(", true)") == 7 and "set_config('role', %s, true)" in sql
+    assert sql.count(", true)") == 7 and "set_config('role', $11, true)" in sql
     assert params == (
         "codefly.current_tenant_id", "p1",
         "codefly.current_user_id", "dana",  # the older setting keeps its bare value
@@ -207,6 +210,9 @@ async def test_access_and_roles_decide_who_gets_a_transaction():
         ("postgresql://ro@db/x?options=-c%20role%3Dapp_x_strict_write", "postgresql://rw@db/x"),
         ("postgresql://ro@db/x?options=--role%3Dapp_x_strict_write", "postgresql://rw@db/x"),
         ("postgresql://ro@db/x", "postgresql://db/x"),  # a login left to the environment
+        ("postgresql://ro@db/x", "postgresql://rw@db/x?role=app_x_strict_write"),  # asyncpg sends it as a setting
+        ("host=db user=ro", "host=db user=rw"),  # asyncpg takes URLs only
+        ("postgresql://ro@db/x?options=-c%20r%5Cole%3Dapp_x_strict_write", "postgresql://rw@db/x"),  # r\ole is role
     ):
         with pytest.raises(ValueError):
             await open_store(read_only, read_write, strict, ROLES)
@@ -236,7 +242,7 @@ async def test_a_capability_carries_a_recorded_binding_and_is_its_stores_alone()
         await store.read(nothing)
 
 
-async def test_a_failed_callback_rolls_back_and_a_failed_commit_is_not_reused():
+async def test_a_failed_callback_rolls_back_and_a_failed_commit_is_rolled_back_too():
     store, _, writer = store_for(strict())
 
     async def failing(tx):
@@ -250,7 +256,7 @@ async def test_a_failed_callback_rolls_back_and_a_failed_commit_is_not_reused():
     writer.failures["ROLLBACK"] = OSError("connection reset")
     with pytest.raises(KeyError) as failed:
         await store.write(failing)
-    assert writer.last.closed and "rollback also failed" in failed.value.__notes__[0]
+    assert writer.last.terminated and "rollback also failed" in failed.value.__notes__[0]
 
     # A statement failed, the callback swallowed it, and the database answered
     # COMMIT with ROLLBACK: that is not a commit.
@@ -270,7 +276,7 @@ async def test_a_failed_callback_rolls_back_and_a_failed_commit_is_not_reused():
 
     store, _, writer = store_for(strict())
     writer.failures["COMMIT"] = server_error("40001")
-    with pytest.raises(psycopg.Error) as conflict:
+    with pytest.raises(asyncpg.PostgresError) as conflict:
         await store.write(nothing)
     assert is_serialization_failure(conflict.value) and writer.statements()[-1] == "ROLLBACK"
 
@@ -326,16 +332,21 @@ def test_statements_that_end_the_transaction_or_change_its_role_are_refused():
     ]
     accepted = [
         "SELECT 1", "", "SET LOCAL statement_timeout = '5s'", "SET LOCAL lock_timeout = 100", "RESET statement_timeout",
-        "PREPARE plan AS SELECT 1", "INSERT INTO commits (note) VALUES (%s)", "UPDATE roles SET role = 'admin'",
+        "PREPARE plan AS SELECT 1", "INSERT INTO commits (note) VALUES ($1)", "UPDATE roles SET role = 'admin'",
         "SELECT 'COMMIT'", "WITH begin AS (SELECT 1) SELECT * FROM begin", "ENDPOINT",
     ]
     refused += [
         "UPDATE t SET x = 1; COMMIT", "SELECT 1;\n-- then\n RESET ROLE", "SELECT $1; rollback", "SELECT E'it\\'s'; COMMIT",
+        "SELECT name'\\'; COMMIT; --'",  # the e ends a name: no escape string, so the quote closes
+        "CREATE TEMP TABLE t AS SELECT 1", "create temporary table t (x int)", "CREATE LOCAL TEMP TABLE t (x int)",
+        "CREATE TEMP TABLE t (x int) ON COMMIT DELETE ROWS", "SELECT 1; CREATE TEMP TABLE t (x int)",
     ]
     accepted += [
         "SELECT ';COMMIT'", "SELECT 'it''s; COMMIT'", "SELECT E'\\'; COMMIT'", 'SELECT 1 AS "x; COMMIT"',
         "SELECT $$; ROLLBACK$$", "DO $body$ BEGIN PERFORM 1; END $body$", "SELECT 1 -- ; COMMIT",
         "SELECT 1 /* ; COMMIT */", "SET LOCAL role.audit = 'on'", "SET LOCAL role2 = 'x'",
+        "CREATE TEMP TABLE t (x int) ON COMMIT DROP", "CREATE TEMPORARY TABLE t ON  commit\n drop AS SELECT 1",
+        "CREATE TABLE temp (x int)", "CREATE TEMP VIEW v AS SELECT 1",
     ]
     for statement in refused:
         with pytest.raises(TransactionControlError):
@@ -441,8 +452,70 @@ def test_sqlstate_helpers_read_chained_and_grouped_errors():
     try:  # ``from None`` says the conflict is not this error's cause
         try:
             raise server_error("40001")
-        except psycopg.Error:
+        except asyncpg.PostgresError:
             raise LookupError("not found") from None
     except LookupError as replaced:
         assert not is_retryable(replaced)
     assert not is_retryable(unique) and is_retryable(server_error("40P01"))
+
+
+async def test_executemany_is_checked_and_a_handle_exposes_asyncpgs_reads():
+    store, reader, writer = store_for(strict())
+
+    async def work(tx):
+        await tx.executemany("INSERT INTO t VALUES ($1)", [("a",), ("b",)])
+        with pytest.raises(TransactionControlError):
+            await tx.executemany("COMMIT", [()])
+        return await tx.fetchval("SELECT 1")
+
+    assert await store.write(work) == "OK"
+    assert ("INSERT INTO t VALUES ($1)", (("a",), ("b",))) in writer.sent
+    with pytest.raises(AttributeError):  # a read transaction has no way to write
+        await store.read(lambda tx: tx.execute("DELETE FROM t"))
+    for statement in ("COMMIT", "SET ROLE x"):
+        for method in ("fetch", "fetchrow", "fetchval"):
+            with pytest.raises(TransactionControlError):
+                await store.read(lambda tx: getattr(tx, method)(statement))
+    assert not any(sql in ("SET ROLE x",) for sql in reader.statements())
+
+
+async def test_maintenance_assumes_its_role_and_clears_every_identity_setting():
+    pool = FakePool()
+    maintenance = Maintenance(pool, "app_x_maintenance", write_isolation="serializable")
+
+    class Qualified(FakeConnection):
+        async def fetchval(self, sql, *args, column=0):
+            self.pool.sent.append((sql, args))
+            return self.pool.qualified
+
+    @contextlib.asynccontextmanager
+    async def acquire():
+        pool.acquired += 1
+        pool.last = Qualified(pool)
+        yield pool.last
+
+    pool.acquire, pool.qualified = acquire, True
+    await maintenance.write(nothing)
+    assert pool.statements()[0] == "BEGIN READ WRITE ISOLATION LEVEL SERIALIZABLE" and pool.statements()[-1] == "COMMIT"
+    sql, params = pool.sent[1]
+    assert sql.count("'', true)") == 6 and "set_config('role', $7, true)" in sql
+    assert params[-1] == "app_x_maintenance" and "codefly.current_tenant_id" in params
+    assert pool.sent[2][1] == ("app_x_maintenance",)
+
+    # A login or a role that could set row security aside is refused, and
+    # nothing of the callback runs.
+    pool.qualified, ran = False, []
+    with pytest.raises(MaintenanceNotQualifiedError) as refused:
+        await maintenance.read(lambda tx: ran.append(tx))
+    assert not ran and pool.statements()[-1] == "ROLLBACK" and isinstance(refused.value, UnauthorizedError)
+
+    pool.qualified = True
+    pool.failures["SELECT set_config"] = server_error("42501")
+    with pytest.raises(MaintenanceNotQualifiedError):
+        await maintenance.read(nothing)
+
+    for role in ("", " app", "none", "a" * 64, None):
+        with pytest.raises(ValueError):
+            Maintenance(FakePool(), role)
+    with pytest.raises(ValueError):
+        Maintenance(None, "app_x_maintenance")

@@ -3,6 +3,7 @@
 from .binding import Access, Binding, Mode, Roles, access_roles
 from .errors import (
     InvalidReachError,
+    MaintenanceNotQualifiedError,
     ModeNotGrantedError,
     NestedTransactionError,
     NoBindingError,
@@ -19,6 +20,7 @@ from .errors import (
     UnknownModeError,
     WriteExceedsReadError,
 )
+from .maintenance import Maintenance, open_maintenance
 from .retry import RetryPolicy, retry
 from .sqlstate import (
     is_check_violation,
@@ -44,7 +46,7 @@ from .store import (
 )
 
 __all__ = [
-    "Access", "Binding", "Capability", "InvalidReachError", "Mode", "ModeNotGrantedError",
+    "Access", "Binding", "Capability", "InvalidReachError", "Maintenance", "MaintenanceNotQualifiedError", "Mode", "ModeNotGrantedError",
     "NestedTransactionError", "NoBindingError", "NoPartitionError", "NoPrincipalError", "NoReachError",
     "ReadOnlyError", "ReadTx", "RetryPolicy", "Roles", "Settings", "Store", "TransactionAbortedError",
     "TransactionClosedError", "TransactionControlError",
@@ -52,5 +54,5 @@ __all__ = [
     "UnauthorizedError", "UnknownAccessError", "UnknownModeError", "WriteExceedsReadError", "WriteTx",
     "access_roles", "is_check_violation", "is_deadlock_detected", "is_foreign_key_violation",
     "is_insufficient_privilege", "is_not_null_violation", "is_retryable", "is_serialization_failure",
-    "is_unique_violation", "open_store", "retry", "sqlstate",
+    "is_unique_violation", "open_maintenance", "open_store", "retry", "sqlstate",
 ]

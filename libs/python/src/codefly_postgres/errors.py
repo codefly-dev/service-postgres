@@ -53,6 +53,12 @@ class WriteExceedsReadError(UnauthorizedError):
     """The binding would write where it may not read."""
 
 
+class MaintenanceNotQualifiedError(UnauthorizedError):
+    """A maintenance transaction was refused: its login may not assume the
+    application role, that role can log in, or one of the two could set row
+    security aside (a superuser, BYPASSRLS, the database's owner)."""
+
+
 class NestedTransactionError(Exception):
     """A transaction was opened inside another transaction of the same store,
     which was built with ``reject_nested=True``. Pass the open ``ReadTx`` or
@@ -71,4 +77,5 @@ class TransactionClosedError(Exception):
 
 
 class TransactionControlError(Exception):
-    """A statement would end the scoped transaction or change its role."""
+    """A statement would end the scoped transaction, change its role, or
+    leave a temporary table behind on the pooled connection."""
