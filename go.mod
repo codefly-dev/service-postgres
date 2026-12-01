@@ -6,7 +6,7 @@ require (
 	cloud.google.com/go/cloudsqlconn v1.27.1
 	github.com/codefly-dev/core v0.19.39
 	github.com/codefly-dev/gortk v0.2.0
-	github.com/codefly-dev/service-postgres/libs/go v0.0.0-20261125185614-0703d3d5e340
+	github.com/codefly-dev/service-postgres/libs/go v0.0.0-20261201154552-72a39c2178b6
 	github.com/gofrs/flock v0.13.2
 	github.com/golang-migrate/migrate/v4 v4.20.1
 	github.com/jackc/pgx/v5 v5.13.0

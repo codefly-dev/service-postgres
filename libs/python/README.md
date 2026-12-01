@@ -97,6 +97,22 @@ and implicit read-write access (a new library has no old callers to keep), and
   login was not granted, so the mode and the access are fenced by which roles
   each login holds. See *Who enforces what* in the Go README.
 
+## Installing
+
+The library is versioned with the repository: every release `vX.Y.Z` carries a
+companion tag `libs/python/vX.Y.Z` on the same commit. Until it is published
+under a name on a package index, a consumer pins that tag:
+
+```
+codefly-postgres @ git+https://github.com/codefly-dev/service-postgres@libs/python/v0.0.156#subdirectory=libs/python
+```
+
+> **Stopgap.** A `git+https` pin is an address, not a published name: it says
+> where the bytes came from and not who released them. The platform's package
+> decision record ends such pins for the packages we author, in favour of a
+> name and a version on an index. Which index is not decided. Pin a tag, never
+> a branch, and expect this line to become `codefly-postgres==X.Y.Z`.
+
 ## Tests
 
 ```sh
