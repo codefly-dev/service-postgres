@@ -86,8 +86,8 @@ github.com/codefly-dev/core v0.19.39 h1:WL1J1NulTXnSCPtdMJuaS++aa+bCCWDlp4/rQkRB
 github.com/codefly-dev/core v0.19.39/go.mod h1:o1QL2R07T7loFtNmf4LgYFVTzR5OPWKwvmTE09iob6k=
 github.com/codefly-dev/gortk v0.2.0 h1:7bOlS5valYz2zil+fZctQNcPCYBcPj86abcw9N8h1hQ=
 github.com/codefly-dev/gortk v0.2.0/go.mod h1:dDWUMFgAP063OCGhTEpV7FFUj9+zTcxxO/nV80VKEwg=
-github.com/codefly-dev/service-postgres/libs/go v0.0.0-20261201154552-72a39c2178b6 h1:7M0YPxtGuJhbOeqIXJFLHzn+cp48zOUi/nAWRO3m2i0=
-github.com/codefly-dev/service-postgres/libs/go v0.0.0-20261201154552-72a39c2178b6/go.mod h1:fQljPQhg3UPHni3r9cvcOWQ4A/ZP1CuAHyEfelu+2ho=
+github.com/codefly-dev/service-postgres/libs/go v0.0.157-0.20261201220145-5a90af30f354 h1:xWnxKPllFa//fbxjXwUeVx1vp96hwIVF2s80gubQBwU=
+github.com/codefly-dev/service-postgres/libs/go v0.0.157-0.20261201220145-5a90af30f354/go.mod h1:fQljPQhg3UPHni3r9cvcOWQ4A/ZP1CuAHyEfelu+2ho=
 github.com/containerd/errdefs v1.0.0 h1:tg5yIfIlQIrxYtu9ajqY42W3lpS19XqdxRQeEwYG8PI=
 github.com/containerd/errdefs v1.0.0/go.mod h1:+YBYIdtsnF4Iw6nWZhJcqGSg/dwvV7tyJ/kCkyJ2k+M=
 github.com/containerd/errdefs/pkg v0.3.0 h1:9IKJ06FvyNlexW690DXuQNx2KA2cUJXx151Xdx3ZPPE=
