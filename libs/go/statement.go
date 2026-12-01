@@ -3,13 +3,15 @@ package postgres
 import (
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
 )
 
 // ErrTransactionControl: a statement sent through a ReadTx or a WriteTx would
-// end the transaction it runs in, or change the role it runs as.
+// end the transaction it runs in, change the role it runs as, or leave a
+// temporary table on the pooled connection.
 var ErrTransactionControl = errors.New("postgres: a scoped transaction does not accept transaction-control or role-changing statements")
 
 // checkStatement refuses, before it is sent, a statement that would end the
@@ -18,6 +20,13 @@ var ErrTransactionControl = errors.New("postgres: a scoped transaction does not 
 // SET [SESSION | LOCAL] ROLE, SET SESSION AUTHORIZATION, and RESET of either
 // or of ALL. The transaction's boundaries belong to the callback's return
 // value, and its savepoints to Savepoint.
+//
+// It also refuses CREATE TEMPORARY TABLE without ON COMMIT DROP. Such a table
+// outlives the transaction on its connection, which goes back to the pool: the
+// next caller of that connection, of any partition, could read it.
+//
+// A function body written BEGIN ATOMIC ... END is refused as well, because its
+// inner semicolons read as statement ends; write the body dollar-quoted.
 //
 // It catches the mistake, by the leading keywords of each statement in the
 // string. It is not a sandbox: set_config, a quoted "role", or a function that
@@ -45,7 +54,9 @@ func statementStarts(sql string) []int {
 			starts = append(starts, position)
 		case character == '\'' || character == '"':
 			// E'...' is the one constant in which a backslash escapes a quote.
-			escapes := character == '\'' && position > 0 && (sql[position-1] == 'E' || sql[position-1] == 'e')
+			// An e that ends a name (name'...') does not make one.
+			escapes := character == '\'' && position > 0 && (sql[position-1] == 'E' || sql[position-1] == 'e') &&
+				(position < 2 || !isWordByte(sql[position-2]))
 			for position++; position < len(sql); position++ {
 				if escapes && sql[position] == '\\' {
 					position++
@@ -102,8 +113,19 @@ func checkLeadingKeywords(sql string) error {
 	if refused {
 		return fmt.Errorf("%w: %s", ErrTransactionControl, strings.TrimSpace(strings.Join(words[:2], " ")))
 	}
+	if words[0] == "CREATE" {
+		kind := words[1:]
+		if kind[0] == "GLOBAL" || kind[0] == "LOCAL" {
+			kind = kind[1:]
+		}
+		if (kind[0] == "TEMP" || kind[0] == "TEMPORARY") && kind[1] == "TABLE" && !onCommitDrop.MatchString(sql) {
+			return fmt.Errorf("%w: a temporary table must be created ON COMMIT DROP, or it stays on the pooled connection for the next caller", ErrTransactionControl)
+		}
+	}
 	return nil
 }
+
+var onCommitDrop = regexp.MustCompile(`(?i)\bON\s+COMMIT\s+DROP\b`)
 
 // leadingKeywords returns the first count bare words of a statement in upper
 // case, skipping white space and comments. A position holds "" once anything

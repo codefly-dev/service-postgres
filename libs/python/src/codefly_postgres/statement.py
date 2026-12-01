@@ -1,6 +1,9 @@
 """Refuse, before it is sent, a statement that would end the scoped transaction,
 change its role, or leave a temporary table on the pooled connection.
 
+A function body written ``BEGIN ATOMIC ... END`` is refused as well, because
+its inner semicolons read as statement ends; write the body dollar-quoted.
+
 It catches the mistake, by the leading keywords of each statement in the
 string. It is not a sandbox: ``set_config``, a quoted ``"role"`` or a function
 that does any of this is not seen, and what such SQL can reach is fenced by the
