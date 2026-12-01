@@ -3,6 +3,7 @@ privilege of their own."""
 
 import asyncio
 import contextlib
+import contextvars
 
 import asyncpg
 import pytest
@@ -18,6 +19,7 @@ from codefly_postgres import (
     ReadOnlyError,
     RetryPolicy,
     Roles,
+    Store,
     TransactionAbortedError,
     TransactionControlError,
     is_insufficient_privilege,
@@ -213,9 +215,16 @@ async def test_transaction_control_and_nesting_are_refused_and_the_transaction_s
 
 
 async def test_a_callback_past_its_deadline_or_cancelled_returns_a_usable_connection(sandbox):
-    store, close = await open_store(
-        sandbox.read_only, sandbox.read_write, lambda: binding(), sandbox.roles, max_size=1, operation_timeout=0.3
-    )
+    # One connection per pool, shared by a Store with a deadline and one with
+    # none: the second proves what the first left behind, on any machine.
+    pools = [await asyncpg.create_pool(dsn, min_size=1, max_size=1) for dsn in (sandbox.read_only, sandbox.read_write)]
+    store = Store(pools[0], pools[1], binding, sandbox.roles, operation_timeout=0.3)
+    patient = Store(pools[0], pools[1], binding, sandbox.roles)
+
+    async def close():
+        for pool in pools:
+            await pool.close()
+
     try:
         async def slow(tx):
             await tx.execute(INSERT, "s1", "human:a", "abandoned")
@@ -229,7 +238,8 @@ async def test_a_callback_past_its_deadline_or_cancelled_returns_a_usable_connec
         with pytest.raises(asyncio.CancelledError):
             await task
         # The one connection of each pool is back, unbound, and nothing stayed.
-        assert await store.write(bodies) == "a-private,b-shared"
+        assert await patient.write(bodies) == "a-private,b-shared"
+        assert await patient.read(bodies) == "a-private,b-shared"
         assert await sandbox.bodies() == "a-in-s2,a-in-t2,a-private,b-private,b-shared"
     finally:
         await close()
@@ -267,8 +277,6 @@ async def test_verify_roles_finds_what_a_login_cannot_assume(sandbox):
 async def test_verify_roles_refuses_one_login_behind_both_pools(sandbox):
     pools = [await asyncpg.create_pool(sandbox.read_write, min_size=1, max_size=1) for _ in range(2)]
     try:
-        from codefly_postgres import Store
-
         store = Store(pools[0], pools[1], binding, Roles(strict_write=sandbox.roles.strict_write))
         with pytest.raises(ModeNotGrantedError, match="the same login"):
             await store.verify_roles()
@@ -327,3 +335,109 @@ async def test_maintenance_refuses_a_login_or_a_role_that_could_set_row_security
         await pool.close()
     with pytest.raises(ValueError):
         await open_maintenance(sandbox.maintenance + ("&" if "?" in sandbox.maintenance else "?") + "role=x", sandbox.maintenance_role)
+
+
+async def test_maintenance_refuses_a_role_that_owns_a_table_whose_row_security_is_not_forced(sandbox):
+    role = sandbox.maintenance_role
+    # An owner is exempt from its table's policies unless they are forced.
+    await sandbox.execute(
+        f"CREATE TABLE owned (tenant text NOT NULL, body text NOT NULL)",
+        "INSERT INTO owned VALUES ('t1', 'one'), ('t2', 'two')",
+        "ALTER TABLE owned ENABLE ROW LEVEL SECURITY",
+        f"ALTER TABLE owned OWNER TO {role}",
+    )
+    maintenance, close = await open_maintenance(sandbox.maintenance, role, max_size=1)
+    try:
+        ran = []
+        with pytest.raises(MaintenanceNotQualifiedError):
+            await maintenance.read(lambda tx: ran.append(tx))
+        assert not ran
+        await sandbox.execute("ALTER TABLE owned FORCE ROW LEVEL SECURITY")
+        assert await maintenance.read(lambda tx: tx.fetchval("SELECT count(*) FROM owned")) == 0  # no policy admits it
+        assert await maintenance.read(bodies) == "a-in-s2,a-in-t2,a-private,b-private,b-shared"
+    finally:
+        await close()
+
+
+async def test_pool_options_carry_a_token_password_and_a_connector(sandbox):
+    """What a cloud deployment passes: a password asked for per connection (an
+    IAM token) and a connect callable (a connector). Proven here on the
+    mechanism, against a local server, not against a cloud."""
+    asked, connected = [], []
+
+    def token() -> str:
+        asked.append(1)
+        return "isolated-fixture-only"
+
+    async def connector(*args, **kwargs):
+        connected.append(kwargs.get("user") or args)
+        return await asyncpg.connect(*args, **kwargs)
+
+    def without_password(url: str) -> str:
+        return url.replace(":isolated-fixture-only@", "@")
+
+    store, close = await open_store(
+        without_password(sandbox.read_only), without_password(sandbox.read_write), binding, sandbox.roles,
+        pool_options={"password": token, "connect": connector},
+    )
+    try:
+        await store.verify_roles()
+        assert await store.read(bodies) == "a-private,b-shared"
+        assert len(asked) >= 2 and len(connected) >= 2  # one connection per pool at least
+    finally:
+        await close()
+    with pytest.raises(ValueError):  # the login is each URL's, never shared
+        await open_store(sandbox.read_only, sandbox.read_write, binding, sandbox.roles, pool_options={"user": "x"})
+    with pytest.raises(ValueError):
+        await open_store(
+            sandbox.read_only, sandbox.read_write, binding, sandbox.roles,
+            pool_options={"server_settings": {"role": sandbox.roles.strict_write}},
+        )
+
+
+async def test_callers_cancelled_at_random_never_leave_anything_on_a_connection(sandbox):
+    """A soak: many callers of two tenants share two connections, and a third
+    of them are cancelled at a random moment. Afterwards every connection is
+    out of a transaction, is the bare login, and carries no identity; and no
+    caller ever read a row of the other tenant."""
+    import random
+
+    rng = random.Random(20261201)
+    callers = [binding("human:a"), Binding(partition="t2", principal="human:a", reach=("s1",), mode=Mode.STRICT, access=Access.READ_WRITE)]
+    expected = {"t1": {"a-private", "b-shared"}, "t2": {"a-in-t2"}}
+    current: contextvars.ContextVar[Binding] = contextvars.ContextVar("caller")
+    store, close = await open_store(sandbox.read_only, sandbox.read_write, current.get, sandbox.roles, max_size=2)
+    leaked: list[str] = []
+
+    async def call(index: int) -> None:
+        bound = callers[index % 2]
+        current.set(bound)
+
+        async def work(tx):
+            await asyncio.sleep(rng.random() * 0.01)
+            seen = {row[0] for row in await tx.fetch("SELECT body FROM item")}
+            if not seen <= expected[bound.partition]:
+                leaked.append(f"{bound.partition} read {seen}")
+            await tx.fetch("SELECT pg_sleep($1)", rng.random() * 0.01)
+
+        await (store.write(work) if index % 3 else store.read(work))
+
+    try:
+        tasks = [asyncio.ensure_future(call(index)) for index in range(300)]
+        for task in tasks:
+            if rng.random() < 0.35:
+                await asyncio.sleep(rng.random() * 0.02)
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        assert not leaked, leaked[:3]
+        for pool, login in ((store._reader, "ro"), (store._writer, "rw")):
+            for _ in range(2):
+                async with pool.acquire() as raw:
+                    assert not raw.is_in_transaction()
+                    assert await raw.fetchval(
+                        "SELECT concat_ws('|', current_user, current_setting('codefly.current_tenant_id', true),"
+                        " current_setting('codefly.current_principal', true))"
+                    ) == f"{sandbox.prefix}_{login}||"
+        assert await sandbox.bodies() == "a-in-s2,a-in-t2,a-private,b-private,b-shared"
+    finally:
+        await close()

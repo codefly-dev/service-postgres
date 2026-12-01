@@ -513,7 +513,20 @@ fails on a live connection is joined to the error that caused it.
 mistake by the leading keywords of each statement in the string, so
 `"UPDATE …; COMMIT"` is refused too. It is not a sandbox: `set_config`
 or a function can still do it, and what such SQL can reach is fenced by the
-login's role memberships, as *Who enforces what* says.
+login's role memberships, as *Who enforces what* says. A function body written
+`BEGIN ATOMIC … END` is refused as well, because its inner semicolons read as
+statement ends; write the body dollar-quoted.
+
+**A temporary table must be `ON COMMIT DROP`.** Any other outlives the
+transaction on its connection, which goes back to the pool, where the next
+caller, of any partition, can read it. `CREATE TEMPORARY TABLE` without it is
+`ErrTransactionControl`.
+
+**Maintenance refuses a role that owns a table whose row security is not
+forced.** An owner is exempt from such a table's policies, so `OpenMaintenance`
+refuses a login or an application role that owns one, or is a member of a role
+that does, alongside privileged logins and database owners. Package `rowscope`
+forces row security on every table it protects.
 
 **A transaction opened inside a callback is a second transaction.** It runs on
 another connection, commits on its own even if the outer one rolls back, cannot

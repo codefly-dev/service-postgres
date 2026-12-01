@@ -88,10 +88,11 @@ Each transaction assumes the application role and clears every identity
 setting, so a policy authorizes it by that role alone. It is refused, as
 `MaintenanceNotQualifiedError`, when the login may not assume the role, when
 the role can log in, or when either of them is a superuser, holds `BYPASSRLS`,
-`CREATEROLE`, `CREATEDB` or `REPLICATION`, or owns the database. It does not
-check table ownership: a table the application role owns without `FORCE ROW
-LEVEL SECURITY` is not confined for it, so migrations must force it, as
-package `rowscope` does. Go asks that once per new connection; Python asks it in every
+`CREATEROLE`, `CREATEDB` or `REPLICATION`, owns the database, or owns a table
+whose row security is enabled and not forced. An owner is exempt from such a
+table's policies, so what maintenance may reach is what its migrations
+granted, never an exemption from row security. Package `rowscope` forces row
+security on every table it protects. Go asks that once per new connection; Python asks it in every
 transaction, which costs one round trip.
 
 ## Rules that are the same in both
@@ -104,6 +105,8 @@ transaction, which costs one round trip.
 - **`COMMIT`, `ROLLBACK`, `BEGIN`, `SAVEPOINT`, `SET ROLE`, `RESET ROLE` and the
   like are `TransactionControlError`, not sent.** That catches the mistake by
   the leading keywords of each statement in the string; it is not a sandbox.
+- **A function body written `BEGIN ATOMIC … END` is refused too**, because its
+  inner semicolons read as statement ends. Write the body dollar-quoted.
 - **A temporary table must be `ON COMMIT DROP`.** Any other stays on the pooled
   connection, where the next caller, of any tenant, can read it; `CREATE TEMP
   TABLE` without it is `TransactionControlError`.
@@ -133,8 +136,12 @@ The package has its own version, tagged `libs/python/vX.Y.Z`. Until it is
 published under a name on a package index, a consumer pins that tag:
 
 ```
-codefly-postgres @ git+https://github.com/codefly-dev/service-postgres@libs/python/v0.1.0#subdirectory=libs/python
+codefly-postgres @ git+https://github.com/codefly-dev/service-postgres@libs/python/v0.1.1#subdirectory=libs/python
 ```
+
+A deployment whose connections need more than a URL passes `pool_options` to
+`open_store`, which hands them to `asyncpg.create_pool`: a `password` callable
+for a short-lived token, a `connect` callable for a cloud connector, `ssl`.
 
 `0.0.156` was the only release on psycopg 3. `0.1.0` is on asyncpg, and its
 transaction handles have different methods.

@@ -486,8 +486,12 @@ async def _rollback(connection: Any) -> BaseException | None:
     """Roll back shielded from the caller's cancellation and deadline, so a
     callback that gave up still returns a usable connection to the pool. A
     connection whose rollback fails is terminated, and the pool discards it."""
+    rollback = asyncio.ensure_future(connection.execute("ROLLBACK"))
+    # When the wait below gives up, the rollback is still in flight and fails
+    # once its connection is terminated: that failure is expected, so collect it.
+    rollback.add_done_callback(lambda done: done.cancelled() or done.exception())
     try:
-        await asyncio.wait_for(asyncio.shield(connection.execute("ROLLBACK")), ROLLBACK_TIMEOUT)
+        await asyncio.wait_for(asyncio.shield(rollback), ROLLBACK_TIMEOUT)
         return None
     except BaseException as err:
         with contextlib.suppress(BaseException):

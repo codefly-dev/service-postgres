@@ -7,6 +7,7 @@ on:
     branches: [main]
     paths:
       - "libs/python/**"
+      - "runtime-image.json"
       - ".github/workflows/python-library.yml"
 
 permissions:
@@ -30,6 +31,31 @@ jobs:
       - run: |
           container=$(docker run --detach --rm --pull=never --publish 127.0.0.1::5432 \
             --env POSTGRES_HOST_AUTH_METHOD=trust --tmpfs /var/lib/postgresql/data "$POSTGRES_TEST_IMAGE")
+          trap 'docker rm --force "$container" >/dev/null' EXIT
+          for _ in $(seq 60); do
+            docker exec "$container" pg_isready -h 127.0.0.1 -U postgres >/dev/null 2>&1 && break
+            sleep 1
+          done
+          port=$(docker port "$container" 5432/tcp | head -1 | sed 's/.*://')
+          ROW_SCOPE_TEST_DSN="postgres://postgres@127.0.0.1:${port}/postgres" .venv/bin/pytest -W error
+
+  # The same suite on the image this repository ships: Postgres 17, as a
+  # service that consumes the library runs it. The image is the one
+  # runtime-image.json locks, so this job moves with every relock.
+  store-postgres17:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: libs/python
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - run: python3 -m venv .venv && .venv/bin/pip install --quiet -e '.[dev]'
+      - run: |
+          image=$(python3 -c "import json; lock = json.load(open('../../runtime-image.json')); print(lock['name'] + '@' + lock['digest'])")
+          docker pull "$image"
+          container=$(docker run --detach --rm --pull=never --publish 127.0.0.1::5432 \
+            --env POSTGRES_HOST_AUTH_METHOD=trust --tmpfs /var/lib/postgresql/data "$image")
           trap 'docker rm --force "$container" >/dev/null' EXIT
           for _ in $(seq 60); do
             docker exec "$container" pg_isready -h 127.0.0.1 -U postgres >/dev/null 2>&1 && break
