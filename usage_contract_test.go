@@ -10,8 +10,8 @@ import (
 	"testing"
 
 	usagecontract "github.com/codefly-dev/core/contracts/usage"
-	basev0 "github.com/codefly-dev/core/generated/go/codefly/base/v0"
-	agentv0 "github.com/codefly-dev/core/generated/go/codefly/services/agent/v0"
+	basev1 "github.com/codefly-dev/core/generated/go/codefly/base/v1"
+	agentv1 "github.com/codefly-dev/core/generated/go/codefly/services/agent/v1"
 )
 
 func parsedUsageContract(t *testing.T) *usagecontract.Contract {
@@ -27,7 +27,7 @@ func parsedUsageContract(t *testing.T) *usagecontract.Contract {
 // tooling reads exactly the file in this repository.
 func TestTheAgentAdvertisesItsUsageContractVerbatim(t *testing.T) {
 	parsedUsageContract(t)
-	info, err := NewService().GetAgentInformation(context.Background(), &agentv0.AgentInformationRequest{})
+	info, err := NewService().GetAgentInformation(context.Background(), &agentv1.AgentInformationRequest{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -116,13 +116,13 @@ type file struct {
 	calls   []string
 }
 
-func consumerIndex(files ...file) *basev0.SemanticIndex {
-	index := &basev0.SemanticIndex{State: basev0.SemanticIndexState_SEMANTIC_INDEX_STATE_COMPLETE, Languages: []string{"go"}}
+func consumerIndex(files ...file) *basev1.SemanticIndex {
+	index := &basev1.SemanticIndex{State: basev1.SemanticIndexState_SEMANTIC_INDEX_STATE_COMPLETE, Languages: []string{"go"}}
 	for _, source := range files {
-		index.Files = append(index.Files, &basev0.SemanticFile{Path: source.path, Language: "go", Imports: source.imports})
-		symbol := &basev0.SemanticSymbol{Name: "f", Location: &basev0.SemanticLocation{Path: source.path}}
+		index.Files = append(index.Files, &basev1.SemanticFile{Path: source.path, Language: "go", Imports: source.imports})
+		symbol := &basev1.SemanticSymbol{Name: "f", Location: &basev1.SemanticLocation{Path: source.path}}
 		for line, call := range source.calls {
-			symbol.Calls = append(symbol.Calls, &basev0.SemanticUse{Name: call, Location: &basev0.SemanticLocation{Path: source.path, StartLine: int32(line + 1), StartColumn: 1}})
+			symbol.Calls = append(symbol.Calls, &basev1.SemanticUse{Name: call, Location: &basev1.SemanticLocation{Path: source.path, StartLine: int32(line + 1), StartColumn: 1}})
 		}
 		index.Symbols = append(index.Symbols, symbol)
 	}

@@ -40,10 +40,10 @@ type Binding struct {
     Reach     []string // the scopes this call may read; empty is ErrNoReach
     Mode      Mode     // Strict or Privileged; the zero value is ErrUnknownMode
     Actor     string   // who is executing; recorded, read by no policy
-    Access    Access   // Read or ReadWrite; the zero value is what ReadOnly says
+    Access    Access   // Read or ReadWrite; required: the zero value is ErrUnknownAccess
     WriteMode  Mode     // whose rows it writes, when narrower than Mode; zero is Mode
     WriteReach []string // the scopes it may write, when fewer than Reach; nil is Reach
-    ReadOnly  bool     // Deprecated: Access: Read. Still wins over Access.
+    ReadOnly  bool     // Deprecated: Access: Read. Still wins over Access, and stands in for a missing one.
 }
 
 type Roles struct {
@@ -81,6 +81,21 @@ A `ReadWrite` Binding may write less than it reads, two ways:
 - `WriteReach` — the scopes it may write, a subset of `Reach`. It reads the
   others and cannot insert into, update or delete in them. A scope outside
   `Reach` is `ErrWriteExceedsRead`. To write nowhere, say `Access: Read`.
+
+`Access` is required, like `Mode`: a Binding that names neither `Read` nor
+`ReadWrite` is `ErrUnknownAccess` before a connection is acquired, so a
+`Binder` that forgets it fails every call instead of handing out a write. It
+used to mean `ReadWrite`. A Store whose Binder, or whose recorded `Capability`
+bindings, predate `Access` keeps that reading with the deprecated
+`postgres.WithImplicitReadWriteAccess()` until they name it.
+
+`store.VerifyRoles(ctx)` checks at startup, or from a readiness probe, that
+each pool's login can assume the roles the Store names for it — it assumes each
+one in a transaction it rolls back, exactly as a bound transaction does. A role
+that was renamed, never created or never granted is then `ErrModeNotGranted`
+naming the pool and the role, instead of the first request of that mode
+failing. It proves the logins hold enough; that they hold no more is the gate's
+job (`migrationtest.CheckRowScope`).
 
 In every case a row's partition, scope and principal never change after
 insert, an empty reach reaches nothing, and nobody crosses a partition. There
@@ -479,6 +494,127 @@ ROW_SCOPE_TEST_DSN="postgres://postgres@$(docker port rowscope-pg 5432)/postgres
 docker rm -f rowscope-pg
 ```
 
+## Transactions: what the boundary does, and what it leaves to you
+
+Everything here is the same for `Factory`, `Store` and `Maintenance`: they
+share one transaction implementation.
+
+**One callback, one transaction.** The callback's return value is the only
+commit and the only rollback: `nil` commits, an error or a panic rolls back.
+Check the error of `Write` itself, because the commit can fail. A rollback is
+sent on a context that outlives the operation's, so a callback that gave up on
+its deadline still returns a usable connection to the pool; a rollback that
+fails on a live connection is joined to the error that caused it.
+
+**Statements that would end the transaction are refused, not sent.** `COMMIT`,
+`ROLLBACK`, `BEGIN`, `SAVEPOINT`, `RELEASE`, `DISCARD`, `SET [LOCAL] ROLE`,
+`SET SESSION AUTHORIZATION` and `RESET ROLE` / `RESET ALL` through `Query`,
+`QueryRow`, `Exec` or a batch are `ErrTransactionControl`. That catches the
+mistake by the leading keywords of each statement in the string, so
+`"UPDATE …; COMMIT"` is refused too. It is not a sandbox: `set_config`
+or a function can still do it, and what such SQL can reach is fenced by the
+login's role memberships, as *Who enforces what* says.
+
+**A transaction opened inside a callback is a second transaction.** It runs on
+another connection, commits on its own even if the outer one rolls back, cannot
+see the outer one's uncommitted rows, can wait forever on a lock the outer one
+holds, and takes two connections per call. `store.Read` inside `store.Write`
+is the same thing. Work that belongs together takes the callback's `ReadTx` or
+`WriteTx` as a parameter — a `WriteTx` is a `ReadTx`:
+
+```go
+func (r *Orders) Total(ctx context.Context, tx postgres.ReadTx, id string) (int64, error) { … }
+
+err := store.Write(ctx, func(ctx context.Context, tx postgres.WriteTx) error {
+    total, err := orders.Total(ctx, tx, id) // same transaction, same snapshot
+    …
+})
+```
+
+`postgres.WithoutNestedTransactions()` makes the mistake an error: a
+transaction opened with a callback's context on the same `Factory`, `Store` or
+`Maintenance` is `ErrNestedTransaction` before a connection is acquired. It is
+opt-in because existing code may nest on purpose; without it, a
+`TransactionTracer` sees `Nested: true`. Only the context is checked, so a
+goroutine given a fresh context is not seen.
+
+**Savepoints** are for a step that may fail without failing the rest:
+
+```go
+err := postgres.Savepoint(ctx, tx, func(ctx context.Context, tx postgres.WriteTx) error {
+    _, err := tx.Exec(ctx, insertOptional, id)
+    return err // undone alone; tx stays usable, with the same role and settings
+})
+```
+
+**Batches** send several statements in one round trip, inside the transaction:
+
+```go
+batch := &pgx.Batch{}
+batch.Queue(`SELECT … WHERE id = $1`, a)
+batch.Queue(`SELECT … WHERE id = $1`, b)
+results, err := postgres.SendBatch(ctx, tx, batch) // read each, then results.Close()
+```
+
+`Savepoint` and `SendBatch` are functions over the optional interfaces
+`SavepointTx` and `BatchTx`, not new methods of `ReadTx` and `WriteTx`: an
+application's own implementation of those two (a test fake) keeps compiling,
+and gets `ErrUnsupportedTransaction` if asked. Neither hands out the
+connection, the `pgx.Tx` or the pool.
+
+**Returning a value** without a variable declared outside the callback:
+
+```go
+order, err := postgres.WriteResult(ctx, store, func(ctx context.Context, tx postgres.WriteTx) (Order, error) {
+    rows, err := tx.Query(ctx, updateOrder, id, status)
+    if err != nil {
+        return Order{}, err
+    }
+    return pgx.CollectExactlyOneRow(rows, pgx.RowToStructByName[Order])
+})
+```
+
+`ReadResult` is the same for reads. The value is returned only once the
+transaction committed.
+
+**Isolation and retries.** `WithReadIsolation` and `WithWriteIsolation` select
+the level of each side; without them it is the database's default, normally
+`READ COMMITTED`. Under `RepeatableRead` or `Serializable` a write that loses
+to a concurrent one fails with SQLSTATE `40001` instead of waiting, so those
+writes run under `Retry`:
+
+```go
+err := postgres.Retry(ctx, postgres.RetryPolicy{MaxAttempts: 3}, func(ctx context.Context) error {
+    return store.Write(ctx, transfer)
+})
+```
+
+`Retry` runs the whole operation again — a new Binding, a new transaction, the
+callback from its first statement — with a jittered, doubling wait, for at most
+`MaxAttempts` and until `ctx` ends. By default it retries only what
+`IsRetryable` reports: a serialization failure (`40001`) or a deadlock
+(`40P01`), where the server itself said the transaction was rolled back. It
+never retries a connection that dropped, because a commit sent on it may have
+happened. Whatever the callback does outside the database happens once per
+attempt: send no message and call no service from it. `RetryResult` is `Retry`
+with a value.
+
+**Reading a failure.** `IsUniqueViolation(err, "orders_key")`,
+`IsForeignKeyViolation`, `IsCheckViolation`, `IsNotNullViolation`,
+`IsSerializationFailure`, `IsDeadlockDetected`, `IsInsufficientPrivilege` and
+`SQLState` read the server's SQLSTATE through any wrapping. `42501` is two
+things the server does not tell apart by code: a row policy refusing a written
+row, which is a caller reaching outside its Binding, and a role with no
+privilege on the object, which is a missing grant. Do not report every `42501`
+as the first.
+
+**Observing it.** `WithTransactionTracer` reports every transaction: the
+boundary, read or write, a Store's role (which names the mode and the access),
+the isolation, the `Retry` attempt and whether it was nested; then whether it
+committed, its error, and the time spent waiting for a connection, binding, in
+the callback and committing. It is told no tenant, principal, statement or
+argument, so everything in it is safe as a metric label.
+
 ## Service-owned maintenance
 
 `OpenMaintenance(ctx, connection, applicationRole, options...)` opens a separate
@@ -500,9 +636,10 @@ or makes a request writer's credential less privileged. Separate process/secret
 identities must be provisioned by the platform when that isolation is required.
 
 `WithReadIsolation(pgx.RepeatableRead)` preserves a consistent snapshot across
-multiple queries. It affects readers only; writers keep their existing isolation
-semantics and application-owned row locking. Failed callbacks roll back as in the
-existing scoped Factory. Without this option, existing read isolation is unchanged.
+multiple queries. It affects readers only; writers keep the database's default
+and application-owned row locking unless `WithWriteIsolation` says otherwise.
+Failed callbacks roll back as in the existing scoped Factory. Without these
+options, isolation is unchanged.
 
 ## Restricted sessions
 

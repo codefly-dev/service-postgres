@@ -7,7 +7,7 @@
 # fails a consumer that had no release in which to hear about the rule.
 schema: codefly/usage/v1
 summary: >-
-  Reach Postgres only through the service library (libs/go, libs/rust). It
+  Reach Postgres only through the service library (libs/go). It
   owns the non-privileged roles, the split between the read-only and the
   read-write connection, and the tenant and user identity row-level security
   reads. A connection you open yourself has none of that.
@@ -42,11 +42,6 @@ rules:
           - database/sql.OpenDB
         forbid-import:
           - github.com/lib/pq
-      - language: rust
-        forbid-import:
-          - tokio_postgres
-          - deadpool_postgres
-          - sqlx
     except-paths:
       - "**/*_test.go"
       - "**/testdata/**"

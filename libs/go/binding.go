@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -50,6 +51,8 @@ var (
 	// ErrReadOnly: the binding may not write.
 	ErrReadOnly = fmt.Errorf("%w: this binding may not write", ErrUnauthorized)
 	// ErrUnknownAccess: the binding's access is not one this package defines.
+	// The zero Access is unknown, like the zero Mode: a Binding nobody decided
+	// may write does not write.
 	ErrUnknownAccess = fmt.Errorf("%w: the binding has an unknown access", ErrUnauthorized)
 	// ErrWriteExceedsRead: the binding would write where it may not read: a
 	// write mode wider than its mode, or a write reach outside its reach.
@@ -124,8 +127,9 @@ type Binding struct {
 	Mode Mode
 	// Actor is who is executing, recorded for audit. No policy reads it.
 	Actor string
-	// Access is Read or ReadWrite. The zero value is what ReadOnly says, so a
-	// Binding written before Access existed means what it meant.
+	// Access is Read or ReadWrite. Required: the zero value is
+	// ErrUnknownAccess, unless ReadOnly says Read or the Store was built
+	// WithImplicitReadWriteAccess.
 	Access Access
 	// WriteMode is whose rows it writes, when that is narrower than Mode: a
 	// Privileged Binding with a Strict WriteMode reads every principal's rows
@@ -254,6 +258,19 @@ func (roles Roles) validate() error {
 		}
 	}
 	return nil
+}
+
+// WithImplicitReadWriteAccess reads a Binding that names no Access as
+// ReadWrite, which is what it meant before Access was required. It is for a
+// Store whose Binder, or whose recorded Capability bindings, predate Access.
+//
+// Deprecated: set Access on every Binding; a Binder that forgets it then
+// fails with ErrUnknownAccess instead of handing out a write.
+func WithImplicitReadWriteAccess() Option {
+	return func(configuration *config) error {
+		configuration.implicitReadWrite = true
+		return nil
+	}
 }
 
 // WithWriteReachSetting changes the transaction-local setting a Store installs
@@ -397,7 +414,7 @@ func (s *Store) Reader(ctx context.Context) (*Reader, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Reader{beginner: s.reader, scope: scope, operationTimeout: s.config.operationTimeout, isolation: s.config.readIsolation}, nil
+	return &Reader{plan: s.config.plan(s, "store", s.reader, scope, s.config.readIsolation)}, nil
 }
 
 // Writer resolves the call's Binding and returns a write capability bound to
@@ -415,7 +432,7 @@ func (s *Store) Writer(ctx context.Context) (*Writer, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Writer{beginner: s.writer, scope: scope, operationTimeout: s.config.operationTimeout}, nil
+	return &Writer{plan: s.config.plan(s, "store", s.writer, scope, s.config.writeIsolation)}, nil
 }
 
 // Read runs fn in one read-only transaction bound to the call's Binding.
@@ -434,6 +451,59 @@ func (s *Store) Write(ctx context.Context, fn func(context.Context, WriteTx) err
 		return err
 	}
 	return writer.InTransaction(ctx, fn)
+}
+
+// VerifyRoles checks, against the database, that each pool's login can assume
+// the roles this Store names for it: the reader's the read roles, the writer's
+// the write roles. It assumes each one in a transaction it rolls back, exactly
+// as a bound transaction does, and reads no row. Call it at startup or from a
+// readiness probe: a role that was renamed, never created or never granted is
+// then found there, with ErrModeNotGranted naming the pool and the role,
+// instead of by the first request of that mode.
+//
+// It proves the logins hold enough, not that they hold no more:
+// migrationtest.CheckRowScope is the gate for what the roles and logins may
+// reach.
+func (s *Store) VerifyRoles(ctx context.Context) error {
+	if s == nil || ctx == nil {
+		return errors.New("a Postgres store and a context are required")
+	}
+	if s.config.operationTimeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, s.config.operationTimeout)
+		defer cancel()
+	}
+	strictWrite, _ := s.roles.write(Strict)
+	privilegedWrite, _ := s.roles.write(Privileged)
+	var failures []error
+	for _, pool := range []struct {
+		name     string
+		beginner transactionBeginner
+		roles    []string
+	}{
+		{"reader", s.reader, []string{s.roles.read(Strict), s.roles.read(Privileged)}},
+		{"writer", s.writer, []string{strictWrite, privilegedWrite}},
+	} {
+		for _, role := range pool.roles {
+			if role == "" {
+				continue
+			}
+			if err := assumeRole(ctx, pool.beginner, role); err != nil {
+				failures = append(failures, fmt.Errorf("the %s login and role %q: %w", pool.name, role, err))
+			}
+		}
+	}
+	return errors.Join(failures...)
+}
+
+func assumeRole(ctx context.Context, beginner transactionBeginner, role string) error {
+	tx, err := beginner.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return fmt.Errorf("begin Postgres role verification: %w", err)
+	}
+	_, err = tx.Exec(ctx, `SELECT set_config('role', $1, true)`, role)
+	err = roleRefusal(err)
+	return errors.Join(err, rollbackTransaction(ctx, tx))
 }
 
 type capabilityContextKey struct{}
@@ -457,7 +527,7 @@ func (s *Store) Capability(binding Binding) (*Capability, error) {
 	if s == nil {
 		return nil, errors.New("Postgres store is not configured")
 	}
-	normalized, err := normalizeBinding(binding)
+	normalized, err := normalizeBinding(binding, s.config.implicitReadWrite)
 	if err != nil {
 		return nil, err
 	}
@@ -488,7 +558,7 @@ func (s *Store) bind(ctx context.Context) (Binding, error) {
 		return Binding{}, ErrNoBinding
 	}
 	if bound, ok := ctx.Value(capabilityContextKey{}).(boundCapability); ok && bound.store == s {
-		return normalizeBinding(bound.binding)
+		return normalizeBinding(bound.binding, s.config.implicitReadWrite)
 	}
 	binding, err := s.binder.Bind(ctx)
 	if err != nil {
@@ -497,14 +567,15 @@ func (s *Store) bind(ctx context.Context) (Binding, error) {
 		}
 		return Binding{}, errors.Join(ErrNoBinding, err)
 	}
-	return normalizeBinding(binding)
+	return normalizeBinding(binding, s.config.implicitReadWrite)
 }
 
 // normalizeBinding validates a Binding and makes everything it leaves to a
 // default explicit. Everything refused here is refused before a connection is
-// acquired, and nothing here widens: a default is the narrower reading, except
-// the access of a Binding that names none, which is what ReadOnly always meant.
-func normalizeBinding(binding Binding) (Binding, error) {
+// acquired, and nothing here widens: a default is the narrower reading. The one
+// exception is opted into: implicitReadWrite reads a Binding that names no
+// access as ReadWrite.
+func normalizeBinding(binding Binding, implicitReadWrite bool) (Binding, error) {
 	binding.Partition = strings.TrimSpace(binding.Partition)
 	binding.Principal = strings.TrimSpace(binding.Principal)
 	binding.Actor = strings.TrimSpace(binding.Actor)
@@ -536,6 +607,9 @@ func normalizeBinding(binding Binding) (Binding, error) {
 	case binding.ReadOnly:
 		binding.Access = Read
 	case binding.Access == 0:
+		if !implicitReadWrite {
+			return Binding{}, ErrUnknownAccess
+		}
 		binding.Access = ReadWrite
 	}
 	binding.ReadOnly = binding.Access == Read
@@ -685,9 +759,12 @@ func installBinding(ctx context.Context, tx transaction, scope transactionScope)
 		bound.actorSetting, bound.actor, bound.role,
 		bound.writeReachSetting, bound.writeReach,
 	)
-	if err == nil {
-		return nil
-	}
+	return roleRefusal(err)
+}
+
+// roleRefusal marks the two ways the server refuses a role as
+// ErrModeNotGranted.
+func roleRefusal(err error) error {
 	// 42501: the login is not a member of the role with SET. 22023: there is
 	// no such role. Either way the mode, or the access, is not this login's to
 	// assume.

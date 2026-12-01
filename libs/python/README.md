@@ -1,37 +1,158 @@
-# Codefly Postgres repositories for Python
+# Postgres Python library
 
-This package gives module code transaction-scoped access to a Codefly store. The
-application opens Psycopg pools using its deployment's resolved connections and
-owns their lifecycle. The same API accepts pools connected through an
-environment-provided Cloud SQL proxy.
+The Python counterpart of [`libs/go`](../go/README.md), for services built on
+asyncpg. It installs the same transaction-local settings and
+assumes the same roles in the same single statement, so a table protected by
+package `rowscope` is confined identically for a Go and a Python service.
 
-Inject a `Reader` or `Writer` into the domain repository that needs it. Wire
-`RequestRepository` once at the service boundary. Its `authenticate` callback
-reads the verified request context and returns a Pydantic `Principal`. Its
-`authorize_write` callback evaluates application permission for that principal.
-Pass the store's maintenance roles as `denied_roles` and supply a separate
-writer pool only to a process authorized to write.
+It covers the **bound transaction**: `Store`, `Binding`, read and write
+transactions, what only the owner of the transaction can do, and `Maintenance`
+for work that belongs to no caller. It does **not** yet have what the Go
+library has for the connection itself — connection profiles, cloud identity
+(Cloud SQL connector, Entra tokens), trust anchors, connection policies — nor
+`Factory`. Until it does, a deployment that needs any of those builds its own
+asyncpg pools and hands them to `Store(reader, writer, binder, roles)`.
+
+The driver is asyncpg because that is what the Python services this library is
+for already use: a transaction handle has asyncpg's `fetch`, `fetchrow`,
+`fetchval`, `execute` and `executemany`, with `$1` parameters.
 
 ```python
-from codefly_postgres import Reader
+from codefly_postgres import Access, Binding, Mode, access_roles, open_store
 
-def invoice_total(repository: Reader, invoice_id: int):
-    with repository.read() as tx:
-        return tx.execute(
-            "SELECT total FROM invoices WHERE id = %s", (invoice_id,)
-        ).fetchone()
+def binder() -> Binding:           # from whatever your framework verified
+    caller = current_caller.get()  # a contextvar your middleware set
+    return Binding(
+        partition=caller.tenant, principal=f"human:{caller.user}",
+        reach=tuple(caller.scopes), mode=Mode.STRICT, access=Access.READ_WRITE,
+    )
+
+store, close = await open_store(read_only_dsn, read_write_dsn, binder, access_roles("app_x"))
+await store.verify_roles()         # at startup: each login can assume its roles
+
+async def rename(tx):
+    return await tx.fetchval("UPDATE item SET body = $1 WHERE id = $2 RETURNING id", body, item_id)
+
+renamed = await store.write(rename)
 ```
 
-Each request transaction installs the Go library's default RLS settings,
-`codefly.current_tenant_id` and `codefly.current_user_id`, transaction-locally.
-Read transactions also request PostgreSQL read-only mode. The database controls
-table privileges and enforces the policies installed by store migrations.
+## What each object is
 
-Wire `MaintenanceRepository` only into the maintenance process, using its own
-dedicated pool and delegated NOLOGIN role. It selects that role within each
-transaction and clears request identity settings. Both repository types check
-database ownership and privileged role memberships at checkout.
+| Object | Made | Lives for | Carries an identity? |
+| --- | --- | --- | --- |
+| `Store` | at startup, once per process | the process | no: two pools, the role names and a binder |
+| `Binding` | per call, by your binder | one call | yes: partition (the tenant), principal (the user), reach, mode, access |
+| `ReadTx` / `WriteTx` | inside `store.read` / `store.write` | the callback | yes, as a role and settings on the connection until commit or rollback |
+| `Capability` | `store.capability(binding)`, when a job is admitted | the job record | yes: one recorded Binding, honoured by its own Store only |
+| `Maintenance` | at startup, in the maintenance process only | the process | no, and its transactions carry none: one application role, every identity setting cleared |
 
-Run `uv sync --locked`, `uv run --locked pytest` and
-`uv run --locked pyright src tests` in this directory. The integration suite uses
-`initdb` and `pg_ctl` from PATH to create and stop an isolated local cluster.
+Repository functions take a `ReadTx` or a `WriteTx`; a `WriteTx` is a `ReadTx`.
+
+## Where it matches the Go library, and where it is Python
+
+| | Go | Python |
+| --- | --- | --- |
+| open | `OpenStore(ctx, ro, rw, binder, roles, opts...)` | `await open_store(ro, rw, binder, roles, **opts)` |
+| run | `store.Read(ctx, fn)`, `store.Write(ctx, fn)` | `await store.read(fn)`, `await store.write(fn)`; both return fn's value |
+| the call's identity | `Binder.Bind(ctx)` | `binder()`, sync or async, usually reading a `contextvar` |
+| statements | `tx.Query`, `tx.QueryRow`, `tx.Exec` | `await tx.fetch(sql, *args)`, `tx.fetchrow`, `tx.fetchval`, and on a `WriteTx` `tx.execute`, which returns the command tag |
+| part that may fail alone | `postgres.Savepoint(ctx, tx, fn)` | `async with tx.savepoint():` |
+| one round trip | `postgres.SendBatch(ctx, tx, batch)` | `await tx.executemany(sql, rows)`: one statement, many argument tuples |
+| lock a resource in the tenant | `tx.ScopedAdvisoryLock(ctx, ns, parts...)` | `await tx.scoped_advisory_lock(ns, *parts)`; the same key |
+| retry | `postgres.Retry(ctx, policy, op)` | `await retry(policy, op)` |
+| isolation | `WithReadIsolation`, `WithWriteIsolation` | `read_isolation=`, `write_isolation=` |
+| nesting | `WithoutNestedTransactions()` | `reject_nested=True` |
+| tracing | `WithTransactionTracer` | `tracer=` |
+| startup check | `store.VerifyRoles(ctx)` | `await store.verify_roles()`; it also refuses one login behind both pools |
+| work that belongs to no caller | `OpenMaintenance(ctx, conn, role, opts...)` | `await open_maintenance(conn, role, **opts)`, then `maintenance.read(fn)` / `maintenance.write(fn)` |
+| deadline | `WithOperationTimeout` | `operation_timeout=` seconds |
+| errors | `errors.Is(err, postgres.ErrReadOnly)` | `except ReadOnlyError` |
+| SQLSTATEs | `IsUniqueViolation(err, name)` … | `is_unique_violation(err, name)` … |
+
+Not in Python: the two-role form of `Roles`, the deprecated `ReadOnly` field
+and implicit read-write access (a new library has no old callers to keep), and
+`CopyIntoTemporaryTable`.
+
+## Maintenance
+
+A retention job or a cross-tenant repair has no caller to bind. It gets a
+`Maintenance`, wired on its own pool and login into the process that does that
+work and no other:
+
+```python
+maintenance, close = await open_maintenance(maintenance_dsn, "app_x_maintenance")
+await maintenance.write(lambda tx: tx.execute("DELETE FROM item WHERE expires_at < now()"))
+```
+
+Each transaction assumes the application role and clears every identity
+setting, so a policy authorizes it by that role alone. It is refused, as
+`MaintenanceNotQualifiedError`, when the login may not assume the role, when
+the role can log in, or when either of them is a superuser, holds `BYPASSRLS`,
+`CREATEROLE`, `CREATEDB` or `REPLICATION`, or owns the database. It does not
+check table ownership: a table the application role owns without `FORCE ROW
+LEVEL SECURITY` is not confined for it, so migrations must force it, as
+package `rowscope` does. Go asks that once per new connection; Python asks it in every
+transaction, which costs one round trip.
+
+## Rules that are the same in both
+
+- **`access` is required.** A Binding that names neither `READ` nor
+  `READ_WRITE` is `UnknownAccessError` before a connection is acquired.
+- **The callback is the transaction.** Returning commits; raising rolls back,
+  on a path shielded from the caller's cancellation and deadline, so a callback
+  that gave up still returns a usable connection to the pool.
+- **`COMMIT`, `ROLLBACK`, `BEGIN`, `SAVEPOINT`, `SET ROLE`, `RESET ROLE` and the
+  like are `TransactionControlError`, not sent.** That catches the mistake by
+  the leading keywords of each statement in the string; it is not a sandbox.
+- **A temporary table must be `ON COMMIT DROP`.** Any other stays on the pooled
+  connection, where the next caller, of any tenant, can read it; `CREATE TEMP
+  TABLE` without it is `TransactionControlError`.
+- **A callback that swallows a failed statement did not commit.** Postgres has
+  aborted the transaction; `store.write` raises `TransactionAbortedError`
+  instead of returning. Use `tx.savepoint()` for a step that may fail.
+- **A `tx` dies with its callback.** Used afterwards, by a task that kept it,
+  it raises `TransactionClosedError`: its connection may already serve another
+  caller.
+- **A transaction opened inside a callback is a second transaction**, on
+  another connection, that commits on its own. Pass the open `tx` instead;
+  `reject_nested=True` makes the mistake `NestedTransactionError`.
+- **`retry` runs the whole operation again**, only for a serialization failure
+  (`40001`) or a deadlock (`40P01`), never for a dropped connection. Whatever
+  the callback does outside the database happens once per attempt.
+- **`42501` is two things**: a row policy refusing a written row, and a role
+  with no privilege on the object. `is_insufficient_privilege` does not tell
+  you which.
+- **It is not a boundary against SQL the process can be made to run verbatim.**
+  Such SQL can rebind the settings. What it cannot do is assume a role its
+  login was not granted, so the mode and the access are fenced by which roles
+  each login holds. See *Who enforces what* in the Go README.
+
+## Installing
+
+The package has its own version, tagged `libs/python/vX.Y.Z`. Until it is
+published under a name on a package index, a consumer pins that tag:
+
+```
+codefly-postgres @ git+https://github.com/codefly-dev/service-postgres@libs/python/v0.1.0#subdirectory=libs/python
+```
+
+`0.0.156` was the only release on psycopg 3. `0.1.0` is on asyncpg, and its
+transaction handles have different methods.
+
+> **Stopgap.** A `git+https` pin is an address, not a published name: it says
+> where the bytes came from and not who released them. The platform's package
+> decision record ends such pins for the packages we author, in favour of a
+> name and a version on an index. Which index is not decided. Pin a tag, never
+> a branch, and expect this line to become `codefly-postgres==X.Y.Z`.
+
+## Tests
+
+```sh
+uv venv .venv && uv pip install -p .venv/bin/python -e '.[dev]'
+.venv/bin/pytest                      # no database
+ROW_SCOPE_TEST_DSN=postgres://postgres@127.0.0.1:5432/postgres .venv/bin/pytest
+```
+
+With `ROW_SCOPE_TEST_DSN`, a superuser on a disposable server, the suite builds
+its own database, logins, roles and policies, and runs the Store against them.
+Without it those tests skip.

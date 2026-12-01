@@ -23,7 +23,7 @@ func newTestStore(t *testing.T, reader, writer transactionBeginner, binder Binde
 }
 
 func strictBinding() Binding {
-	return Binding{Partition: "p1", Principal: "human:dana", Reach: []string{"s1", "s2"}, Mode: Strict, Actor: "service:wiki"}
+	return Binding{Partition: "p1", Principal: "human:dana", Reach: []string{"s1", "s2"}, Mode: Strict, Actor: "service:wiki", Access: ReadWrite}
 }
 
 func TestStoreBindsSettingsAndRoleInOneStatement(t *testing.T) {
@@ -227,7 +227,7 @@ func TestReadOnlyBindingCannotObtainAWriter(t *testing.T) {
 func TestBindingIsNormalizedAndNotSharedWithItsCaller(t *testing.T) {
 	backend := &fakeBeginner{tx: &fakeTransaction{}}
 	reach := []string{"s2", "s1", "s2"}
-	binder := FixedBinder(Binding{Partition: " p1 ", Principal: "agent:s1", Reach: reach, Mode: Privileged})
+	binder := FixedBinder(Binding{Partition: " p1 ", Principal: "agent:s1", Reach: reach, Mode: Privileged, Access: Read})
 	reach[0] = "elsewhere"
 	store := newTestStore(t, backend, backend, binder, testRoles)
 	if err := store.Read(context.Background(), func(context.Context, ReadTx) error { return nil }); err != nil {
