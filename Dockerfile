@@ -34,11 +34,11 @@ RUN rm /usr/local/bin/gosu
 # libxml2 and xz-libs are libxslt's dependencies: --upgrade moves them with it,
 # so they are named too rather than left to float. The Alpine index keeps only
 # the newest -rN of a package, so a pin here stops resolving the day upstream
-# revises it (OpenSSL 3.5.9-r0 -> r1 did on 2026-11-23, r1 -> r2 by 2026-12-01); move the pin and relock.
+# revises it (OpenSSL 3.5.9-r0 -> r1 did on 2026-11-23, r1 -> r2 and then 3.5.10-r0, both on 2026-12-01); move the pin and relock.
 RUN apk add --no-cache --upgrade \
     krb5-libs=1.22.3-r0 \
-    libcrypto3=3.5.9-r2 \
-    libssl3=3.5.9-r2 \
+    libcrypto3=3.5.10-r0 \
+    libssl3=3.5.10-r0 \
     libuuid=2.42.3-r1 \
     libxml2=2.13.9-r5 \
     libxslt=1.1.43-r4 \
