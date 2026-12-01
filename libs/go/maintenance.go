@@ -66,7 +66,9 @@ func NewMaintenance(pool *pgxpool.Pool, options ...Option) (*Maintenance, error)
 
 // OpenMaintenance selects an explicit application group through a service-owned
 // connection capability. It rejects privileged logins, login-enabled application
-// roles and database owners. It never creates roles or changes memberships.
+// roles and database owners, and a login or group that owns a table whose row
+// security is enabled and not forced: an owner is exempt from such a table's
+// policies. It never creates roles or changes memberships.
 func OpenMaintenance(ctx context.Context, connection, applicationRole string, options ...Option) (*Maintenance, func(), error) {
 	if ctx == nil || strings.TrimSpace(connection) == "" || strings.TrimSpace(applicationRole) == "" {
 		return nil, nil, errors.New("maintenance context, connection and application role are required")
@@ -104,13 +106,16 @@ func OpenMaintenance(ctx context.Context, connection, applicationRole string, op
 		 AND NOT (a.rolsuper OR a.rolcreatedb OR a.rolcreaterole OR a.rolreplication OR a.rolbypassrls)
 		 AND NOT (l.rolsuper OR l.rolcreatedb OR l.rolcreaterole OR l.rolreplication OR l.rolbypassrls)
 		 AND d.datdba NOT IN (a.oid,l.oid)
+		 AND NOT EXISTS (SELECT FROM pg_class c
+		   WHERE c.relkind IN ('r','p') AND c.relrowsecurity AND NOT c.relforcerowsecurity
+		     AND (pg_has_role(a.oid, c.relowner, 'MEMBER') OR pg_has_role(l.oid, c.relowner, 'MEMBER')))
 		 FROM pg_roles a, pg_roles l, pg_database d
 		 WHERE a.rolname=current_user AND l.rolname=session_user AND d.datname=current_database()`, applicationRole).Scan(&safe)
 		if err != nil {
 			return errors.New("cannot qualify maintenance Postgres role")
 		}
 		if !safe {
-			return errors.New("maintenance requires a restricted login and non-owner application group")
+			return errors.New("maintenance requires a restricted login and a non-owner application group that owns no table whose row security is not forced")
 		}
 		return nil
 	}

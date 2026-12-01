@@ -530,6 +530,26 @@ func TestConnectionPolicyPostgres(t *testing.T) {
 			t.Fatal(err)
 		}
 		close()
+		// An owner is exempt from its table's policies unless they are forced:
+		// an application role that owns such a table is not qualified.
+		exec("CREATE TABLE " + ident("unforced") + " (tenant text)")
+		defer exec("DROP TABLE IF EXISTS " + ident("unforced"))
+		exec("ALTER TABLE " + ident("unforced") + " ENABLE ROW LEVEL SECURITY")
+		exec("ALTER TABLE " + ident("unforced") + " OWNER TO " + ident("jobs"))
+		_, close, err = OpenMaintenance(ctx, connection("writer"), role("jobs"))
+		if close != nil {
+			close()
+		}
+		if err == nil {
+			t.Fatal("an application role that owns a table with unforced row security was qualified")
+		}
+		exec("ALTER TABLE " + ident("unforced") + " FORCE ROW LEVEL SECURITY")
+		_, close, err = OpenMaintenance(ctx, connection("writer"), role("jobs"))
+		if err != nil {
+			t.Fatalf("forcing row security did not qualify the owner: %v", err)
+		}
+		close()
+		exec("DROP TABLE " + ident("unforced"))
 		// A policy neither replaces nor relaxes the mandatory role qualification.
 		exec("ALTER ROLE " + ident("jobs") + " LOGIN")
 		defer exec("ALTER ROLE " + ident("jobs") + " NOLOGIN")
