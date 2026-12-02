@@ -31,11 +31,15 @@ RUN rm /usr/local/bin/gosu
 # zlib 1.3.2-r0, eighteen HIGHs in krb5-libs 1.22.2-r1 fixed in 1.22.3-r0, and
 # CVE-2026-87636 + CVE-2026-9947 in libxslt 1.1.43-r3 fixed in 1.1.43-r4):
 # the pinned base ships the vulnerable revisions and nothing else upgrades them.
+# busybox, busybox-binsh and ssl_client are one source package, named for
+# CVE-2026-140044 (HIGH) in 1.37.0-r31, fixed in r32.
 # libxml2 and xz-libs are libxslt's dependencies: --upgrade moves them with it,
 # so they are named too rather than left to float. The Alpine index keeps only
 # the newest -rN of a package, so a pin here stops resolving the day upstream
 # revises it (OpenSSL 3.5.9-r0 -> r1 did on 2026-11-23, r1 -> r2 and then 3.5.10-r0, both on 2026-12-01); move the pin and relock.
 RUN apk add --no-cache --upgrade \
+    busybox=1.37.0-r32 \
+    busybox-binsh=1.37.0-r32 \
     krb5-libs=1.22.3-r0 \
     libcrypto3=3.5.10-r0 \
     libssl3=3.5.10-r0 \
@@ -44,6 +48,7 @@ RUN apk add --no-cache --upgrade \
     libxslt=1.1.43-r4 \
     musl=1.2.6-r3 \
     musl-utils=1.2.6-r3 \
+    ssl_client=1.37.0-r32 \
     su-exec=0.3-r0 \
     xz-libs=5.8.4-r0 \
     zlib=1.4-r0 && \
