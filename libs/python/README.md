@@ -10,8 +10,10 @@ transactions, what only the owner of the transaction can do, and `Maintenance`
 for work that belongs to no caller. It does **not** yet have what the Go
 library has for the connection itself — connection profiles, cloud identity
 (Cloud SQL connector, Entra tokens), trust anchors, connection policies — nor
-`Factory`. Until it does, a deployment that needs any of those builds its own
-asyncpg pools and hands them to `Store(reader, writer, binder, roles)`.
+`Factory`. Until it does, a deployment that needs any of those passes
+`pool_options` to `open_store` (a `password` callable, a `connect` callable for
+a cloud connector, `ssl`): the library still opens and owns both pools, which
+is what the agent's usage rule `PG-OPEN-001` asks of a consumer.
 
 The driver is asyncpg because that is what the Python services this library is
 for already use: a transaction handle has asyncpg's `fetch`, `fetchrow`,
