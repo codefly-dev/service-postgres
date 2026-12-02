@@ -13,7 +13,7 @@ on that runtime tag.
 ## Normal releases
 
 Tags without `-dev.` call core's `go-service-release.yml`, pinned to the commit
-for core v0.16.0 (`e54bc852f3d40cd1aeafc0ced2369a8c13a51bb8`). It runs the full Go
+for core v0.19.38 (`4ff6eace143a6b1b114232da2b2a5b864c7525c8`). It runs the full Go
 test suite, then checks that the tag's commit is reachable from the repository's
 default branch before running GoReleaser with `GH_PAT`. The caller registers
 arm64 emulation for the bootstrap-image tests. Stable tags produce ordinary
