@@ -7,13 +7,14 @@
 # fails a consumer that had no release in which to hear about the rule.
 schema: codefly/usage/v1
 summary: >-
-  Reach Postgres only through the service library (libs/go). It
-  owns the non-privileged roles, the split between the read-only and the
-  read-write connection, and the tenant and user identity row-level security
-  reads. A connection you open yourself has none of that.
+  Reach Postgres only through the service library (libs/go for Go,
+  libs/python for Python). It owns the non-privileged roles, the split between
+  the read-only and the read-write connection, the tenant and user identity
+  row-level security reads, and where each transaction begins and ends. A
+  connection you open yourself has none of that.
 rules:
   - id: PG-OPEN-001
-    title: Open the database through postgres.Open, never a driver
+    title: Open the database through the library, never a driver
     severity: warn
     since: 0.0.153
     rationale: >-
@@ -23,12 +24,15 @@ rules:
       between the read-only and the read-write login, and skips the role and
       session checks the library runs on every new connection.
     do: >-
-      Call postgres.Open with the read-only and the read-write connection and
-      your authenticator, keep the Factory it returns, and take a Reader or a
-      Writer from the request's context for each unit of work.
+      In Go, call postgres.OpenStore (or postgres.Open) with the read-only
+      and the read-write connection and keep the Store (or Factory) it
+      returns. In Python, call codefly_postgres.open_store the same way; a
+      short-lived password, a cloud connector or TLS settings go in its
+      pool_options. Run each unit of work through the Store's read or write.
     dont: >-
-      Call pgxpool.New, pgx.Connect or sql.Open, import another Postgres
-      driver, or read a connection string out of the environment to pass to
+      Call pgxpool.New, pgx.Connect or sql.Open in Go, or asyncpg.create_pool,
+      asyncpg.connect or psycopg.connect in Python; import another Postgres
+      driver; or read a connection string out of the environment to pass to
       one.
     docs: libs/go/README.md
     detect:
@@ -42,8 +46,18 @@ rules:
           - database/sql.OpenDB
         forbid-import:
           - github.com/lib/pq
+      - language: python
+        forbid-call:
+          - asyncpg.create_pool
+          - asyncpg.connect
+          - psycopg.connect
+        forbid-import:
+          - psycopg2
+          - aiopg
     except-paths:
       - "**/*_test.go"
+      - "**/test_*.py"
+      - "**/conftest.py"
       - "**/testdata/**"
       - "**/tests/**"
 
@@ -151,4 +165,81 @@ rules:
       logical resource inside the tenant.
     dont: >-
       Take a Writer by default, or hold one across reads that need no write.
+    docs: libs/go/README.md
+
+  - id: PG-ACCESS-001
+    title: State the access of every Binding
+    severity: warn
+    since: 0.0.159
+    rationale: >-
+      A Binding says whether its caller may write. One that left the access
+      out used to mean read-write, so a Binder that forgot it handed every
+      caller the write roles. From libs/go 0.0.157 the Store refuses such a
+      Binding before it opens a transaction, and the Python Store always has.
+    do: >-
+      Set Access to Read or ReadWrite on every Binding your Binder returns,
+      from what the verified caller is allowed to do. A handler that only
+      reads calls the Store's read, which uses a read role whatever the
+      access.
+    dont: >-
+      Leave Access unset, set the deprecated ReadOnly field instead, or pass
+      WithImplicitReadWriteAccess to new code: that option exists for a
+      consumer upgrading across 0.0.157 and nothing else.
+    docs: libs/go/README.md
+
+  - id: PG-TXCTL-001
+    title: Leave commit, rollback and savepoints to the library
+    severity: warn
+    since: 0.0.159
+    rationale: >-
+      The role and the tenant and user settings last exactly as long as the
+      transaction the library opened. A COMMIT or ROLLBACK sent as SQL ends
+      it early, and the statements after it run with no identity on a
+      connection the library still believes is bound. The library refuses
+      these statements, so sending one fails the unit of work.
+    do: >-
+      Return nil from the callback to commit and an error to roll back. For a
+      partial rollback use the transaction's Savepoint (savepoint in Python),
+      which keeps the binding.
+    dont: >-
+      Send BEGIN, COMMIT, ROLLBACK, SAVEPOINT, RELEASE, RESET or SET ROLE
+      through a transaction handle, alone or after another statement in the
+      same string.
+    docs: libs/go/README.md
+
+  - id: PG-NEST-001
+    title: Pass the transaction, never open another inside it
+    severity: warn
+    since: 0.0.159
+    rationale: >-
+      A read or write opened inside another's callback is a second
+      transaction on a second connection. It commits even when the outer one
+      rolls back, it cannot see the outer one's uncommitted rows, and the two
+      can block each other or exhaust the pool.
+    do: >-
+      Write repository functions that take a ReadTx or WriteTx, and call them
+      with the transaction the callback received. Open the Store with
+      WithoutNestedTransactions (reject_nested=True in Python) so a
+      nested call is refused instead of silently run.
+    dont: >-
+      Call the Store's read or write, or take a Reader or Writer, from inside
+      a callback that already holds a transaction.
+    docs: libs/go/README.md
+
+  - id: PG-TEMP-001
+    title: Create a temporary table only with ON COMMIT DROP
+    severity: warn
+    since: 0.0.159
+    rationale: >-
+      A temporary table belongs to the connection, and the connection goes
+      back to a pool every tenant shares. A table that outlives its
+      transaction is readable by the next caller on that connection, whoever
+      it is, with no row-level security on it. The library refuses any other
+      form.
+    do: >-
+      Write CREATE TEMPORARY TABLE ... ON COMMIT DROP inside the transaction
+      that uses it. In Go, fill it with WriteTx.CopyIntoTemporaryTable.
+    dont: >-
+      Create a temporary table that is kept or only emptied at commit, or
+      rely on one existing from an earlier transaction.
     docs: libs/go/README.md

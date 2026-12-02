@@ -39,7 +39,7 @@ func TestTheAgentAdvertisesItsUsageContractVerbatim(t *testing.T) {
 // A rule ID is permanent: an exception names it and a finding reports it.
 // Adding a rule adds a line here; removing or renaming one is a decision.
 func TestTheUsageRulesAreTheOnesPublished(t *testing.T) {
-	want := []string{"PG-OPEN-001", "PG-POOL-001", "PG-MIGRATE-001", "PG-MAINT-001", "PG-SCOPE-001", "PG-WRITE-001"}
+	want := []string{"PG-OPEN-001", "PG-POOL-001", "PG-MIGRATE-001", "PG-MAINT-001", "PG-SCOPE-001", "PG-WRITE-001", "PG-ACCESS-001", "PG-TXCTL-001", "PG-NEST-001", "PG-TEMP-001"}
 	contract := parsedUsageContract(t)
 	if len(contract.Rules) != len(want) {
 		t.Fatalf("%d rules, want %d", len(contract.Rules), len(want))
@@ -172,6 +172,30 @@ func TestEveryDetectableRuleCatchesAViolationAndPassesTheLibrary(t *testing.T) {
 		if findings := only.Detect(consumerIndex(inTest)); len(findings) != 0 {
 			t.Errorf("%s reports a test file: %+v", rule.ID, findings)
 		}
+	}
+	// PG-OPEN-001 reaches a Python consumer too: the same rule, the Python
+	// drivers. The library's own entry point is not a finding.
+	python := func(path string, imports, calls []string) *basev1.SemanticIndex {
+		index := consumerIndex(file{path: path, imports: imports, calls: calls})
+		index.Languages = []string{"python"}
+		index.Files[0].Language = "python"
+		return index
+	}
+	for _, violating := range []struct{ imports, calls []string }{
+		{[]string{"asyncpg"}, []string{"asyncpg.create_pool"}},
+		{[]string{"asyncpg"}, []string{"asyncpg.connect"}},
+		{[]string{"psycopg"}, []string{"psycopg.connect"}},
+		{[]string{"psycopg2"}, nil},
+	} {
+		if findings := contract.Detect(python("app/db.py", violating.imports, violating.calls)); len(findings) != 1 || findings[0].RuleID != "PG-OPEN-001" {
+			t.Errorf("a Python consumer importing %v and calling %v has findings %+v, want one PG-OPEN-001", violating.imports, violating.calls, findings)
+		}
+		if findings := contract.Detect(python("tests/test_db.py", violating.imports, violating.calls)); len(findings) != 0 {
+			t.Errorf("a Python test is reported: %+v", findings)
+		}
+	}
+	if findings := contract.Detect(python("app/db.py", []string{"codefly_postgres"}, []string{"codefly_postgres.open_store", "store.write", "tx.fetch"})); len(findings) != 0 {
+		t.Errorf("correct use of the Python library is reported: %+v", findings)
 	}
 	// Whole contract, whole violating service: each detectable rule once.
 	var all []file
