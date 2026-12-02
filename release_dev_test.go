@@ -27,8 +27,8 @@ func TestReleaseWorkflowRoutesDevTagsWithoutTheSharedGate(t *testing.T) {
 	release := workflow.Jobs["release"]
 	require.Equal(t, "github.event_name == 'push' && !contains(github.ref_name, '-dev.')", release.If)
 	require.Equal(t, workflowNeeds{"image"}, release.Needs)
-	require.Equal(t, "codefly-dev/core/.github/workflows/go-service-release.yml@e54bc852f3d40cd1aeafc0ced2369a8c13a51bb8", release.Uses,
-		"core v0.16.0 enforces default-branch reachability for real releases")
+	require.Equal(t, "codefly-dev/core/.github/workflows/go-service-release.yml@4ff6eace143a6b1b114232da2b2a5b864c7525c8", release.Uses,
+		"core v0.19.38 enforces default-branch reachability for real releases")
 	for _, name := range []string{"dev-build", "dev-publish"} {
 		require.Equal(t, "github.event_name == 'push' && contains(github.ref_name, '-dev.')", workflow.Jobs[name].If)
 		require.Empty(t, workflow.Jobs[name].Uses, "dev tags must not enter core's default-branch gate")
