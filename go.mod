@@ -4,7 +4,7 @@ go 1.27.4
 
 require (
 	cloud.google.com/go/cloudsqlconn v1.27.1
-	github.com/codefly-dev/core v0.19.39
+	github.com/codefly-dev/core v0.19.41
 	github.com/codefly-dev/gortk v0.2.0
 	github.com/codefly-dev/service-postgres/libs/go v0.0.157
 	github.com/gofrs/flock v0.13.2
