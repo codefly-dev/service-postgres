@@ -19,6 +19,7 @@ from codefly_postgres import (
     ReadOnlyError,
     RetryPolicy,
     Roles,
+    Settings,
     Store,
     TransactionAbortedError,
     TransactionControlError,
@@ -42,6 +43,10 @@ async def opened(sandbox, bound: Binding, roles: Roles | None = None, **options)
 
 async def bodies(tx) -> str:
     return ",".join(row[0] for row in await tx.fetch('SELECT body FROM item ORDER BY body COLLATE "C"'))
+
+
+async def nothing(tx) -> None:
+    return None
 
 
 INSERT = "INSERT INTO item (tenant, scope, principal, shared, body) VALUES ('t1', $1, $2, false, $3)"
@@ -512,5 +517,59 @@ async def test_callers_cancelled_at_random_never_leave_anything_on_a_connection(
                         " current_setting('codefly.current_principal', true))"
                     ) == f"{sandbox.prefix}_{login}||"
         assert await sandbox.bodies() == "a-in-s2,a-in-t2,a-private,b-private,b-shared"
+    finally:
+        await close()
+
+
+async def test_an_extra_setting_confines_through_a_restrictive_policy_and_ends_with_its_transaction(sandbox):
+    owner = "app.owner_principal"
+    await sandbox.execute(
+        "DELETE FROM item",
+        "ALTER TABLE item ADD COLUMN owner text NOT NULL DEFAULT ''",
+        # current_setting without missing_ok: an uninstalled setting is an
+        # error, not a silently empty reading.
+        f"""CREATE POLICY owner_scope ON item AS RESTRICTIVE FOR ALL
+            USING (current_setting('{owner}') = '*' OR owner = current_setting('{owner}'))
+            WITH CHECK (current_setting('{owner}') <> '*' AND owner = current_setting('{owner}'))""",
+        """INSERT INTO item (tenant, scope, principal, shared, body, owner) VALUES
+            ('t1','s1','agent:s1',false,'inst-42','installation:42'),
+            ('t1','s1','agent:s1',false,'inst-7','installation:7'),
+            ('t1','s1','agent:s1',false,'unowned','')""",
+    )
+    current = [binding("agent:s1", Mode.PRIVILEGED)]
+    # One connection per pool: every transaction reuses the one before it.
+    store, close = await open_store(sandbox.read_only, sandbox.read_write, lambda: current[0], sandbox.roles,
+                                    max_size=1, settings=Settings(extra=(owner,)))
+
+    async def left_on(pool) -> str | None:
+        async with pool.acquire() as raw:
+            return await raw.fetchval("SELECT current_setting($1, true)", owner)
+
+    def bound(value):
+        return binding("agent:s1", Mode.PRIVILEGED, settings=None if value is None else {owner: value})
+
+    try:
+        for value, want in (("installation:42", "inst-42"), ("", "unowned"), ("*", "inst-42,inst-7,unowned"), (None, "unowned")):
+            current[0] = bound("installation:42")
+            await store.read(nothing)
+            current[0] = bound(value)
+            assert await store.read(bodies) == want, value
+            assert await left_on(store._reader) in ("", None)
+
+        current[0] = bound("installation:42")
+
+        async def own_row(tx):
+            assert await tx.fetchval("SELECT current_setting($1)", owner) == "installation:42"
+            assert await bodies(tx) == "inst-42"
+            await tx.execute("INSERT INTO item (tenant, scope, principal, shared, body, owner) VALUES ('t1','s1','agent:s1',false,'new',$1)", "installation:42")
+
+        await store.write(own_row)
+        assert await left_on(store._writer) in ("", None)
+        for value, row_owner in (("installation:42", "installation:7"), ("*", "*"), ("*", "installation:42")):
+            current[0] = bound(value)
+            with pytest.raises(asyncpg.InsufficientPrivilegeError):
+                await store.write(lambda tx: tx.execute(
+                    "INSERT INTO item (tenant, scope, principal, shared, body, owner) VALUES ('t1','s1','agent:s1',false,'refused',$1)", row_owner))
+        assert await sandbox.bodies() == "inst-42,inst-7,new,unowned"
     finally:
         await close()

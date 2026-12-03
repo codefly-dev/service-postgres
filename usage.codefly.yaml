@@ -156,7 +156,11 @@ rules:
       Workload from a WorkloadIssuer. A maintenance transaction that must act
       as a second application role declares it with WithMaintenanceRoles and
       switches with postgres.AsRole, which binds and restores the role and
-      scope itself.
+      scope itself. A policy that reads a further setting (an owner beside the
+      tenant, say) gets it from the Store: declare it with
+      postgres.WithExtraSettings and carry its value in Binding.Settings (in
+      Python, Settings(extra=...) and Binding(settings=...)); the Store
+      installs it transaction-locally with the tenant, and empty when absent.
     dont: >-
       Run set_config, SET or SET LOCAL on the scope settings, or SET ROLE, in
       application SQL.

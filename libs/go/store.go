@@ -161,6 +161,7 @@ type config struct {
 	principalSetting     string
 	actorSetting         string
 	writeReachSetting    string
+	extraSettings        []string
 	operationTimeout     time.Duration
 	rollbackTimeout      time.Duration
 	readIsolation        pgx.TxIsoLevel
@@ -353,6 +354,7 @@ func (f *Factory) principal(ctx context.Context) (Principal, transactionScope, e
 		tenantID:             tenantID,
 		userSetting:          f.config.userSetting,
 		userID:               userID,
+		extraSettings:        f.config.extraSettings,
 	}, nil
 }
 
@@ -411,6 +413,12 @@ type transactionScope struct {
 	// userOnly gives personal requests a lock namespace isolated from tenants
 	// and other users. Tenant-bearing requests retain their existing lock keys.
 	userOnly bool
+	// extraSettings are the names WithExtraSettings declared, installed in the
+	// same statement as the scope; extraValues holds a Store binding's values.
+	// A name with no value is installed empty, so Maintenance and Factory
+	// clear every one of them.
+	extraSettings []string
+	extraValues   map[string]string
 	// bound is set by a Store alone: the rest of a Binding and the role of its
 	// mode and access.
 	bound *boundScope
