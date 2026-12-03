@@ -151,6 +151,7 @@ type WriteTx interface {
 
 type config struct {
 	maxConnections       int32
+	applicationName      string
 	tenantSetting        string
 	tenantSettingAliases []string
 	userSettingAliases   []string

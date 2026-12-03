@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -22,6 +23,61 @@ func WithMaxConnections(maximum int32) Option {
 		c.maxConnections = maximum
 		return nil
 	}
+}
+
+// WithApplicationName labels every connection of each pool opened by OpenPool,
+// Open, OpenStore or OpenMaintenance with the Postgres application_name, on
+// every transport including LocalIdentityProxy and the Cloud SQL connector.
+// The library applies it after the URL is parsed and validated, so profiles
+// that refuse application_name in a URL keep refusing it: the label is the
+// composing service's, never the deployment's connection string. A URL that is
+// allowed one (VerifiedTLS, the Cloud SQL connector) must agree with
+// the option. The name must be 1 to 63 bytes of printable ASCII without
+// surrounding spaces; Postgres would silently truncate a longer one. It does
+// not relabel caller-owned pools passed to NewFactory, NewStore or
+// NewMaintenance.
+func WithApplicationName(name string) Option {
+	return func(c *config) error {
+		if err := validateApplicationName(name); err != nil {
+			return err
+		}
+		c.applicationName = name
+		return nil
+	}
+}
+
+func validateApplicationName(name string) error {
+	if name == "" || strings.TrimSpace(name) != name {
+		return errors.New("Postgres application name must be non-empty without surrounding spaces")
+	}
+	if len(name) > 63 {
+		return errors.New("Postgres application name must be at most 63 bytes")
+	}
+	for i := 0; i < len(name); i++ {
+		if name[i] < 0x20 || name[i] > 0x7e {
+			return errors.New("Postgres application name must be printable ASCII")
+		}
+	}
+	return nil
+}
+
+// applyPoolOptions applies the pool-level options to a parsed and validated
+// configuration, the same way for every constructor and transport.
+func (c config) applyPoolOptions(pool *pgxpool.Config) error {
+	if err := c.applyPoolLimit(pool); err != nil {
+		return err
+	}
+	if c.applicationName == "" {
+		return nil
+	}
+	if parsed := pool.ConnConfig.RuntimeParams["application_name"]; parsed != "" && parsed != c.applicationName {
+		return errors.New("Postgres application name conflicts with the connection")
+	}
+	if pool.ConnConfig.RuntimeParams == nil {
+		pool.ConnConfig.RuntimeParams = map[string]string{}
+	}
+	pool.ConnConfig.RuntimeParams["application_name"] = c.applicationName
+	return nil
 }
 
 func (c config) applyPoolLimit(pool *pgxpool.Config) error {
@@ -82,7 +138,7 @@ func OpenPool(ctx context.Context, connection string, profile ConnectionProfile,
 	if err != nil {
 		return nil, nil, fmt.Errorf("parse Postgres capability: %w", err)
 	}
-	if err := configuration.applyPoolLimit(poolConfig); err != nil {
+	if err := configuration.applyPoolOptions(poolConfig); err != nil {
 		return nil, nil, err
 	}
 	if configuration.accessTokenProvider != nil {

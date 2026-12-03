@@ -105,7 +105,7 @@ func openConnectorCapabilityPools(ctx context.Context, readOnlyConnection, readW
 // they run with the pools' closer, or here on a failure.
 func openValidatedPools(ctx context.Context, readerConfig, writerConfig *pgxpool.Config, closeReader, closeWriter func(), configuration config) (*pgxpool.Pool, *pgxpool.Pool, func(), config, error) {
 	for _, pool := range []*pgxpool.Config{readerConfig, writerConfig} {
-		if err := configuration.applyPoolLimit(pool); err != nil {
+		if err := configuration.applyPoolOptions(pool); err != nil {
 			closeReader()
 			closeWriter()
 			return nil, nil, nil, config{}, err

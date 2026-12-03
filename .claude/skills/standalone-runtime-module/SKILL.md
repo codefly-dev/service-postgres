@@ -74,8 +74,9 @@ them: `connection_profile_postgres_test.go` (`CONNECTION_PROFILE_TEST_DSN`), and
 `SESSION_POLICY_TEST_DSN`). The qualify script selects the last two by name, so a
 new DSN-gated test whose name matches neither `^TestRestrictedSession` nor
 `^TestConnectionPolicy` runs nowhere unless added to its selection. The pool-limit
-constructor regression (`^TestPoolLimit`, untagged, `SESSION_POLICY_TEST_DSN`)
-runs in the same qualification. The row-confinement tests (`^TestSpike`, `^TestRowScope`, tag
+and application-name constructor regressions (`^TestPoolLimit`,
+`^TestApplicationName`, untagged, `SESSION_POLICY_TEST_DSN`) run in the same
+qualification. The row-confinement tests (`^TestSpike`, `^TestRowScope`, tag
 `controlplaneintegration`, `ROW_SCOPE_TEST_DSN`) are selected the same way, across
 `.`, `./migrationtest` and `./rowscopetest`, and a skip among them fails the script.
 

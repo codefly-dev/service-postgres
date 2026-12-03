@@ -107,7 +107,7 @@ func OpenMaintenance(ctx context.Context, connection, applicationRole string, op
 		}
 		return nil, nil, errors.New("invalid maintenance Postgres connection")
 	}
-	if err := c.applyPoolLimit(pc); err != nil {
+	if err := c.applyPoolOptions(pc); err != nil {
 		closeDialer()
 		return nil, nil, err
 	}

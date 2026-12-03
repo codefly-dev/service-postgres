@@ -927,6 +927,19 @@ minimum (`pool_min_conns` or `pool_min_idle_conns`) above it is refused.
 Without the option, parsed pool settings remain unchanged. It does not resize
 caller-owned pools supplied to the `New…` constructors.
 
+`WithApplicationName("outbox-relay")` labels every connection of those same
+pools with Postgres's `application_name`, so a worker stays identifiable in
+`pg_stat_activity` and database observability, on every transport including
+`LocalIdentityProxy` and the Cloud SQL connector. The library sets it after
+parsing and validating the URL, so a profile that refuses `application_name`
+in its URL (loopback, mesh, local proxy, pinned authority) still refuses it,
+whatever the option says; where a URL may carry one (`VerifiedTLS`, the
+connector), it must equal the option or opening fails. The name must be 1 to
+63 bytes of printable ASCII with no surrounding spaces (Postgres would
+truncate a longer one silently); anything else is refused before a pool
+opens. It does not relabel caller-owned pools supplied to the `New…`
+constructors.
+
 `pgxpool` connects lazily, so `OpenPool` pings before returning: a wrong
 credential, an unverifiable server or an unreachable address fails at boot,
 where it is a deployment fault, rather than at the first query, where it reads
