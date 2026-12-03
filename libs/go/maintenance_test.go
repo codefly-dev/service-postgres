@@ -58,3 +58,28 @@ func TestMaintenanceInvalidCompositionFailsClosed(t *testing.T) {
 		t.Fatal("conflicting role accepted")
 	}
 }
+
+func TestMaintenanceRoleFailureNeverRunsCallback(t *testing.T) {
+	refusal := errors.New("role membership revoked")
+	backend := &fakeBeginner{tx: &fakeTransaction{execError: refusal}}
+	c, err := configured()
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := &Maintenance{backend: backend, config: c, applicationRole: "app_worker"}
+	writer, err := m.Writer(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	called := false
+	err = writer.InTransaction(context.Background(), func(context.Context, WriteTx) error {
+		called = true
+		return nil
+	})
+	if called || !errors.Is(err, refusal) || backend.tx.committed || backend.tx.rollbackCalls != 1 {
+		t.Fatalf("role refusal: callback=%t error=%v committed=%t rollbacks=%d", called, err, backend.tx.committed, backend.tx.rollbackCalls)
+	}
+	if got := backend.tx.executions; len(got) != 1 || got[0].statement != `SELECT set_config('role', $1, true)` || !reflect.DeepEqual(got[0].arguments, []any{"app_worker"}) {
+		t.Fatalf("role must be selected before scope installation: %#v", got)
+	}
+}
