@@ -147,6 +147,28 @@ carries its access with it, and is honoured by the Store that minted it alone.
 
 `Open`, `NewFactory`, `Maintenance` and every existing option are unchanged.
 
+### Renaming a tenant setting during a rolling migration
+
+`WithScopeSettings` chooses the canonical tenant and user setting names. While
+some schemas still read an older tenant name, pass
+`WithTenantSettingAliases("app.previous_partition")` alongside it. Store installs
+its `Binding.Partition` into the canonical name and every alias in the same
+statement, before either read or write callbacks. Factory mirrors its
+authenticated tenant; Maintenance clears the canonical name and every alias.
+No alias accepts a separate value or changes the role or access of a transaction.
+
+Names are validated against the final configuration, regardless of option order.
+Aliases must be distinct from each other and all scope/binding settings, ignoring
+case as PostgreSQL does. The option copies its arguments; repeating it replaces
+the list, and an empty list removes aliases.
+
+All assignments are transaction-local: commit and rollback restore the session's
+previous values. Maintenance masks an existing alias session default only for its
+transaction; it does not permanently erase that default. Consumers decide when
+all schemas and rollback targets permit retiring an alias. Until then, configure
+the same aliases on every Store, Factory and Maintenance that shares the policy
+contract.
+
 ### Who enforces what
 
 | | Enforced by the database | Enforced by the library only |

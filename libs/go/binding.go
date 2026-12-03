@@ -693,8 +693,9 @@ func (s *Store) writeScope(binding Binding) (transactionScope, error) {
 func (s *Store) transactionScope(binding Binding, role string, writeReach []string) transactionScope {
 	_, id, _ := strings.Cut(binding.Principal, ":")
 	return transactionScope{
-		tenantSetting: s.config.tenantSetting,
-		tenantID:      binding.Partition,
+		tenantSetting:        s.config.tenantSetting,
+		tenantSettingAliases: s.config.tenantSettingAliases,
+		tenantID:             binding.Partition,
 		// The setting existing policies read keeps its existing, bare value
 		// until the last of them reads the principal reference instead.
 		userSetting: s.config.userSetting,
@@ -742,17 +743,19 @@ func isPrincipalKind(kind string) bool {
 }
 
 // installBinding is the one statement that binds a Store's transaction: six
-// transaction-local settings and the role. The role is an ordinary setting, so
-// this is SET LOCAL ROLE with the name as a parameter.
+// transaction-local settings, any tenant aliases, and the role. The role is an
+// ordinary setting, so this is SET LOCAL ROLE with the name as a parameter.
 func installBinding(ctx context.Context, tx transaction, scope transactionScope) error {
 	bound := scope.bound
-	_, err := tx.Exec(ctx,
+	statement, args := scope.withTenantAliases(
 		`SELECT set_config($1, $2, true), set_config($3, $4, true), set_config($5, $6, true), set_config($7, $8, true), set_config($9, $10, true), set_config('role', $11, true), set_config($12, $13, true)`,
-		scope.tenantSetting, scope.tenantID, scope.userSetting, scope.userID,
-		bound.reachSetting, bound.reach, bound.principalSetting, bound.principal,
-		bound.actorSetting, bound.actor, bound.role,
-		bound.writeReachSetting, bound.writeReach,
+		[]any{
+			scope.tenantSetting, scope.tenantID, scope.userSetting, scope.userID,
+			bound.reachSetting, bound.reach, bound.principalSetting, bound.principal,
+			bound.actorSetting, bound.actor, bound.role,
+			bound.writeReachSetting, bound.writeReach},
 	)
+	_, err := tx.Exec(ctx, statement, args...)
 	return roleRefusal(err)
 }
 
