@@ -9,6 +9,32 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
+// WithMaxConnections bounds each pool opened by OpenPool, Open, OpenStore or
+// OpenMaintenance, including connector pools. It overrides a URL's maximum;
+// a configured minimum above it is refused. Without the option, the parsed
+// pool settings are unchanged. It does not resize caller-owned pools passed
+// to NewFactory, NewStore or NewMaintenance.
+func WithMaxConnections(maximum int32) Option {
+	return func(c *config) error {
+		if maximum <= 0 {
+			return errors.New("Postgres maximum connections must be positive")
+		}
+		c.maxConnections = maximum
+		return nil
+	}
+}
+
+func (c config) applyPoolLimit(pool *pgxpool.Config) error {
+	if c.maxConnections == 0 {
+		return nil
+	}
+	if pool.MinConns > c.maxConnections || pool.MinIdleConns > c.maxConnections {
+		return errors.New("Postgres pool minimum exceeds maximum connections")
+	}
+	pool.MaxConns = c.maxConnections
+	return nil
+}
+
 // OpenPool opens one authenticated pool for one capability, and nothing else.
 //
 // It exists because every other constructor here is opinionated: Open splits a
@@ -55,6 +81,9 @@ func OpenPool(ctx context.Context, connection string, profile ConnectionProfile,
 	poolConfig, err := ParseConnection(connection, profile, configuration.accessTokenProvider != nil)
 	if err != nil {
 		return nil, nil, fmt.Errorf("parse Postgres capability: %w", err)
+	}
+	if err := configuration.applyPoolLimit(poolConfig); err != nil {
+		return nil, nil, err
 	}
 	if configuration.accessTokenProvider != nil {
 		installAccessTokenProvider(poolConfig, configuration.accessTokenProvider)

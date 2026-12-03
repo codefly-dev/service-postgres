@@ -150,6 +150,7 @@ type WriteTx interface {
 }
 
 type config struct {
+	maxConnections       int32
 	tenantSetting        string
 	userSetting          string
 	reachSetting         string
