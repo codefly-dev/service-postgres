@@ -46,6 +46,8 @@ type RuntimeAccess struct {
 	// ReconcileReadOnlyRoleMemberships selects exclusive delegated reader access.
 	// An empty list revokes old memberships without restoring blanket SELECT.
 	// False preserves legacy direct SELECT grants and leaves memberships alone.
+	// A listed role that does not exist is created as SELECT on Schemas
+	// (ensureReaderRole); one that exists is the application's.
 	ReadOnlyRoles                    []string
 	ReconcileReadOnlyRoleMemberships bool
 	// ReconcileReadWriteRoleMemberships controls cluster-wide membership
@@ -148,6 +150,11 @@ func ReconcileRuntimeAccess(ctx context.Context, tx *sql.Tx, access RuntimeAcces
 		}
 	}
 	if access.ReconcileReadOnlyRoleMemberships {
+		for _, role := range access.ReadOnlyRoles {
+			if err := ensureReaderRole(ctx, tx, access, role); err != nil {
+				return err
+			}
+		}
 		if err := validateReaderRoles(ctx, tx, access); err != nil {
 			return err
 		}
@@ -228,7 +235,51 @@ func validateRuntimeAccess(access RuntimeAccess) error {
 	return nil
 }
 
-// Application migrations own reader roles and their table/RLS policies. This
+// ensureReaderRole creates a declared reader role that no migration created: a
+// NOLOGIN, NOINHERIT role holding USAGE and SELECT on the runtime schemas, on
+// their tables now and, through the owner's default privileges, on every table
+// the owner creates later. That is what a reader is for every application whose
+// reads are confined by row security rather than by table, so the application
+// declares the role and writes no migration for it. The owner may assume it, as
+// it may every application role a migration creates, so a migration or a
+// fixture can act as it.
+//
+// A role that exists is the application's, created by its migrations with the
+// grants it chose: it is left exactly as it is, and validateReaderRoles judges
+// it like any other.
+func ensureReaderRole(ctx context.Context, tx *sql.Tx, access RuntimeAccess, role string) error {
+	var exists bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = $1)`, role).Scan(&exists); err != nil {
+		return err
+	}
+	if exists {
+		return nil
+	}
+	if err := ensureGroupRole(ctx, tx, role); err != nil {
+		return fmt.Errorf("create runtime read-only role %q: %w", role, err)
+	}
+	reader := pq.QuoteIdentifier(role)
+	owner := pq.QuoteIdentifier(access.OwnerRole)
+	statements := []string{}
+	for _, schemaName := range access.Schemas {
+		schema := pq.QuoteIdentifier(schemaName)
+		statements = append(statements,
+			`GRANT USAGE ON SCHEMA `+schema+` TO `+reader,
+			`GRANT SELECT ON ALL TABLES IN SCHEMA `+schema+` TO `+reader,
+			`ALTER DEFAULT PRIVILEGES FOR ROLE `+owner+` IN SCHEMA `+schema+` GRANT SELECT ON TABLES TO `+reader,
+		)
+	}
+	statements = append(statements, `GRANT `+reader+` TO `+owner)
+	for _, statement := range statements {
+		if _, err := tx.ExecContext(ctx, statement); err != nil {
+			return fmt.Errorf("grant runtime read-only role %q: %w", role, err)
+		}
+	}
+	return nil
+}
+
+// A reader role is the application's when its migrations create it, with its
+// table/RLS policies, and the agent's otherwise (ensureReaderRole). This
 // boundary refuses obvious elevation instead of turning the read-only group into
 // a second writer. Checks cover transitive role authority and existing objects in
 // the declared schemas; owners must retain those properties when changing grants.

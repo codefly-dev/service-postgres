@@ -108,7 +108,10 @@ type Settings struct {
 	RuntimeSchemas []string `yaml:"runtime-schemas"`
 
 	// RuntimeReadOnlyRoles selects exclusive reader delegation. Omitted keeps
-	// direct SELECT. An explicit empty list grants no table access.
+	// direct SELECT. An explicit empty list grants no table access. A listed
+	// role the migrations did not create is created by the agent, after them,
+	// as a NOLOGIN role with SELECT on the runtime schemas; one they created is
+	// left as they made it.
 	RuntimeReadOnlyRoles *[]string `yaml:"runtime-read-only-roles,omitempty"`
 
 	// RuntimeReadWriteRoles is the explicit allow-list of application-defined
