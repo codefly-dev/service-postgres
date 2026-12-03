@@ -631,6 +631,52 @@ opt-in because existing code may nest on purpose; without it, a
 `TransactionTracer` sees `Nested: true`. Only the context is checked, so a
 goroutine given a fresh context is not seen.
 
+**A held transaction** is a write transaction kept open between calls rather
+than for one callback: a fence a caller takes, keeps while it does other work,
+and lifts. It is for work whose extent no callback can wrap, such as a
+streaming RPC that must hold a control-plane lock until it ends:
+
+```go
+fenced, held, err := store.Hold(ctx) // Maintenance.Hold is the same; a Factory has none
+if err != nil {
+    return err
+}
+defer held.Release() // rolls back unless committed; idempotent
+if err := held.ScopedAdvisoryLock(fenced, "installation", id); err != nil {
+    return err
+}
+// Other work under the fence: its own transactions, on other connections.
+if err := store.Write(fenced, recordProgress); err != nil {
+    return err
+}
+return held.Commit(fenced)
+```
+
+- `Held` is a `WriteTx` bound exactly as a `Write` callback's is: the same role
+  and settings, the same statement checks, `Savepoint`, `SendBatch` and, for a
+  Maintenance opened by `OpenMaintenance`, `AsRole`. A Read binding is
+  `ErrReadOnly`.
+- `Commit(ctx)` commits; `Release()` rolls back if it was not committed. After
+  either, every use of `Held` is `ErrHeldTransactionEnded`.
+- **The hold ends with its context.** When the `ctx` given to `Hold` ends, the
+  transaction is rolled back and its connection returned to the pool, so a hold
+  nobody releases keeps neither a connection nor a lock past its context.
+  `WithOperationTimeout` bounds acquiring and binding the hold, not how long it
+  lasts. The returned context is derived from `ctx` and is cancelled when the hold
+  ends; run the fenced work on it, and ending the hold interrupts that work.
+- **Nesting.** `Read` and `Write` on the returned context (or on `ctx`) are
+  *different* transactions, on purpose: they commit on their own, do not see
+  what the hold wrote and has not committed, and wait on any lock it holds.
+  `WithoutNestedTransactions` does not refuse them, because the context carries
+  no open transaction. `Hold` called from inside a `Read` or `Write` callback of
+  the same Store is a nested transaction and is refused under it.
+- A hold takes a connection of the writer's pool for as long as it lasts: size
+  the pool for the holds and the transactions run under them together.
+- `Held` is safe for concurrent use; its statements are serialized. An open
+  `Rows` or `BatchResults` keeps the transaction until it is closed: another
+  statement or `Commit` meanwhile is `ErrHeldResultOpen`, and a `Release`, or
+  the end of the context, rolls back when it is closed.
+
 **Savepoints** are for a step that may fail without failing the rest:
 
 ```go
