@@ -77,7 +77,12 @@ func OpenMaintenance(ctx context.Context, connection, applicationRole string, op
 	if err != nil {
 		return nil, nil, err
 	}
-	if err := resolveExternalIdentity(ctx, &c); err != nil {
+	connector := c.maintenanceProfile.Transport == CloudSQLConnector
+	if connector {
+		if err := checkCloudSQLIdentity(c); err != nil {
+			return nil, nil, err
+		}
+	} else if err := resolveExternalIdentity(ctx, &c); err != nil {
 		return nil, nil, err
 	}
 	if c.operationTimeout > 0 {
@@ -85,7 +90,16 @@ func OpenMaintenance(ctx context.Context, connection, applicationRole string, op
 		ctx, cancel = context.WithTimeout(ctx, c.operationTimeout)
 		defer cancel()
 	}
-	pc, err := ParseConnection(connection, c.maintenanceProfile, c.accessTokenProvider != nil)
+	var pc *pgxpool.Config
+	closeDialer := func() {}
+	if connector {
+		// The connector's own login, or another reached with its borrowed
+		// token (cloudSQLPoolConfig): a maintenance login is meant to be a
+		// login of its own.
+		pc, closeDialer, err = cloudSQLPoolConfig(ctx, connection, c.maintenanceProfile)
+	} else {
+		pc, err = ParseConnection(connection, c.maintenanceProfile, c.accessTokenProvider != nil)
+	}
 	if err != nil {
 		if c.maintenanceProfile.Transport != "" {
 			return nil, nil, err
@@ -93,6 +107,7 @@ func OpenMaintenance(ctx context.Context, connection, applicationRole string, op
 		return nil, nil, errors.New("invalid maintenance Postgres connection")
 	}
 	if role := pc.ConnConfig.RuntimeParams["role"]; role != "" && role != applicationRole {
+		closeDialer()
 		return nil, nil, errors.New("maintenance application role conflicts with connection")
 	}
 	pc.ConnConfig.RuntimeParams["role"] = applicationRole
@@ -124,19 +139,26 @@ func OpenMaintenance(ctx context.Context, connection, applicationRole string, op
 	})
 	pool, err := pgxpool.NewWithConfig(ctx, pc)
 	if err != nil {
+		closeDialer()
 		return nil, nil, profileConnectionError(c.maintenanceProfile, errors.New("cannot open maintenance Postgres capability"))
 	}
+	var once sync.Once
+	closePool := func() {
+		once.Do(func() {
+			pool.Close()
+			closeDialer()
+		})
+	}
 	if err := pool.Ping(ctx); err != nil {
-		pool.Close()
+		closePool()
 		return nil, nil, profileConnectionError(c.maintenanceProfile, err)
 	}
 	maintenance, err := NewMaintenance(pool, options...)
 	if err != nil {
-		pool.Close()
+		closePool()
 		return nil, nil, profileConnectionError(c.maintenanceProfile, err)
 	}
-	var once sync.Once
-	return maintenance, func() { once.Do(pool.Close) }, nil
+	return maintenance, closePool, nil
 }
 
 func (m *Maintenance) scope() transactionScope {

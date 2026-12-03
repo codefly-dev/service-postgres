@@ -926,12 +926,29 @@ pool, closePool, err := postgres.OpenPool(ctx, "postgres:///records", profile,
 ```
 
 The URL names a database and, optionally, a login; an omitted login is the
-workload's own service account, and a login naming another principal is refused.
+workload's own service account. A login naming another service account is
+reached with that account's borrowed token: the workload asks IAM for it, which
+needs `roles/iam.serviceAccountTokenCreator` on exactly that account (the same
+grant the IAM-password path uses), while the Admin API calls stay the
+workload's own. A login that is no service account is refused.
 Host, port, password, `sslmode` and certificate keys are refused: each is the
 connector's. The transport requires the `gcp-cloud-sql` external identity and
 refuses an access-token provider beside it. Private IP only; the connector's
-built-in metrics export is off. It is opened by `OpenPool`; `Open` and
-`OpenMaintenance` refuse it until they wire the dialer.
+built-in metrics export is off.
+
+Every constructor takes it. `Open` and `OpenStore` give the reader and the
+writer each the dialer of its own login, and keep refusing one login for both,
+so a pod reaches its store as two logins: its own, and one it borrows.
+`WithConnectionProfiles` takes the connector for both capabilities or neither.
+`OpenMaintenance` takes it through `WithMaintenanceConnectionProfile`.
+
+```go
+profiles := postgres.WithConnectionProfiles(profile, profile)
+store, closeStore, err := postgres.OpenStore(ctx,
+    "postgres://records-reader%40project.iam@/records", // borrowed
+    "postgres:///records",                              // the workload's own
+    binder, roles, postgres.WithExternalIdentity(postgres.IssuerGCPCloudSQL), profiles)
+```
 
 `VerifiedTLS` requires an explicit PostgreSQL URL, login, database, a single TCP
 host and `sslmode=verify-full`; every effective endpoint is checked and driver

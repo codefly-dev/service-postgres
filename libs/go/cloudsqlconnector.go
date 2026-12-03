@@ -16,6 +16,8 @@ import (
 	"cloud.google.com/go/cloudsqlconn/instance"
 	"cloud.google.com/go/compute/metadata"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"golang.org/x/oauth2"
+	"golang.org/x/oauth2/google"
 )
 
 // A Cloud SQL instance is reached through the connector rather than by
@@ -49,9 +51,10 @@ const cloudSQLConnectorHost = "cloud-sql-connector.invalid"
 // the configuration is valid, but only openCloudSQLPool installs the dialer.
 var errNoCloudSQLDialer = errors.New("Cloud SQL connector capability opened without the connector: use OpenPool")
 
-// errConnectorOpenPoolOnly refuses the connector where this package has not
-// wired it: Open and OpenMaintenance build their pools without a dialer.
-var errConnectorOpenPoolOnly = fmt.Errorf("%w: transport %q is opened by OpenPool only", ErrConnectionProfile, CloudSQLConnector)
+// errConnectorMixed refuses a reader and a writer of which only one goes through
+// the connector: the two capabilities of one store reach one instance, and a
+// split would authenticate one of them by a path the other cannot vouch for.
+var errConnectorMixed = fmt.Errorf("%w: a reader and a writer reach one instance, so either both go through transport %q or neither does", ErrConnectionProfile, CloudSQLConnector)
 
 // cloudSQLDialer is the slice of *cloudsqlconn.Dialer this package uses, so a
 // test can stand in for the Admin API and the instance.
@@ -60,7 +63,12 @@ type cloudSQLDialer interface {
 	Close() error
 }
 
-// newCloudSQLDialer builds the connector for the workload's own identity.
+// newCloudSQLDialer builds the connector for one login. A nil login token
+// source is the workload's own identity, which authenticates both the Admin API
+// calls and the login. Any other login is authenticated with its own borrowed
+// token, while the Admin API calls stay the workload's: the connector embeds the
+// login's token in the client certificate the server reads the principal from,
+// and asks for that certificate as the workload.
 //
 // Private IP only: the instances this serves have no public address, and a
 // dialer allowed to fall back to one would turn a missing route into a
@@ -68,12 +76,46 @@ type cloudSQLDialer interface {
 // the workload's service account and there is no password. Built-in metrics
 // off: the connector would otherwise export telemetry to the cloud's
 // monitoring API, an outbound call and a grant this workload was never given.
-var newCloudSQLDialer = func(ctx context.Context) (cloudSQLDialer, error) {
-	return cloudsqlconn.NewDialer(ctx,
+var newCloudSQLDialer = func(ctx context.Context, login oauth2.TokenSource) (cloudSQLDialer, error) {
+	options := []cloudsqlconn.Option{
 		cloudsqlconn.WithIAMAuthN(),
 		cloudsqlconn.WithDefaultDialOptions(cloudsqlconn.WithPrivateIP()),
 		cloudsqlconn.WithBuiltInMetrics(false),
-	)
+	}
+	if login != nil {
+		api, err := google.DefaultTokenSource(ctx, gcpCloudSQLAdminScope)
+		if err != nil {
+			return nil, fmt.Errorf("resolve workload identity credentials for the Cloud SQL Admin API: %w", err)
+		}
+		options = append(options, cloudsqlconn.WithIAMAuthNTokenSources(api, login))
+	}
+	return cloudsqlconn.NewDialer(ctx, options...)
+}
+
+// gcpCloudSQLAdminScope is the scope of the workload's own token when the
+// connector authenticates another login: it calls the Admin API for the
+// instance's authority and the client certificate, and never logs in.
+const gcpCloudSQLAdminScope = "https://www.googleapis.com/auth/sqlservice.admin"
+
+// cloudSQLBorrowedLogin returns the token source another login is
+// authenticated with: the workload asks IAM for that principal's Cloud SQL
+// token, which needs roles/iam.serviceAccountTokenCreator on exactly that
+// account. It is the exchange the IAM-password path already makes
+// (gcpcloudsql.go), so the grant a deployment makes is one grant for both.
+var cloudSQLBorrowedLogin = func(ctx context.Context, own, login string) (oauth2.TokenSource, error) {
+	ownTokens, err := google.DefaultTokenSource(ctx, gcpCloudSQLScope)
+	if err != nil {
+		return nil, fmt.Errorf("resolve workload identity credentials: %w", err)
+	}
+	caller, err := google.DefaultTokenSource(ctx, gcpImpersonationScope)
+	if err != nil {
+		return nil, fmt.Errorf("resolve workload identity credentials for impersonation: %w", err)
+	}
+	identity, err := newGCPIdentity(own, ownTokens, caller, gcpIAMCredentialsEndpoint, nil)
+	if err != nil {
+		return nil, err
+	}
+	return identity.borrow(login)
 }
 
 // cloudSQLWorkloadLogin is the Cloud SQL login of the workload's own service
@@ -187,29 +229,48 @@ func parseCloudSQLConnection(connection string, profile ConnectionProfile, token
 }
 
 // openCloudSQLPool is OpenPool for the connector transport.
-//
-// The login may be omitted from the URL (`postgres:///records`), and then it
-// is the workload's own — the one login a pod's identity can authenticate as
-// without an impersonation grant, and the one a deployment can name without
-// knowing which service account the cell minted. A login that names another
-// principal is refused: reaching it would need that principal's token, which
-// this path does not mint.
 func openCloudSQLPool(ctx context.Context, connection string, profile ConnectionProfile, configuration config) (*pgxpool.Pool, func(), error) {
-	if err := profile.validate(); err != nil {
+	if err := checkCloudSQLIdentity(configuration); err != nil {
 		return nil, nil, err
-	}
-	if configuration.accessTokenProvider != nil {
-		return nil, nil, fmt.Errorf("%w: the Cloud SQL connector authenticates the login itself, and an access-token provider would authenticate it a second way", ErrExternalIdentity)
-	}
-	if configuration.externalIdentity != IssuerGCPCloudSQL {
-		return nil, nil, fmt.Errorf("%w: transport %q requires the %q external identity, the credential the connector authenticates with", ErrExternalIdentity, CloudSQLConnector, IssuerGCPCloudSQL)
 	}
 	if configuration.operationTimeout > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, configuration.operationTimeout)
 		defer cancel()
 	}
-	connection, err := withWorkloadLogin(ctx, connection)
+	poolConfig, closeDialer, err := cloudSQLPoolConfig(ctx, connection, profile)
+	if err != nil {
+		return nil, nil, err
+	}
+	return openDialledPool(ctx, poolConfig, closeDialer, profile, "")
+}
+
+// checkCloudSQLIdentity holds a connector capability to the one credential the
+// connector authenticates with.
+func checkCloudSQLIdentity(configuration config) error {
+	if configuration.accessTokenProvider != nil {
+		return fmt.Errorf("%w: the Cloud SQL connector authenticates the login itself, and an access-token provider would authenticate it a second way", ErrExternalIdentity)
+	}
+	if configuration.externalIdentity != IssuerGCPCloudSQL {
+		return fmt.Errorf("%w: transport %q requires the %q external identity, the credential the connector authenticates with", ErrExternalIdentity, CloudSQLConnector, IssuerGCPCloudSQL)
+	}
+	return nil
+}
+
+// cloudSQLPoolConfig parses a connector capability and installs the dialer of
+// its login. The login may be omitted from the URL (`postgres:///records`), and
+// then it is the workload's own — the one login a pod's identity
+// authenticates as directly, and the one a deployment can name without knowing
+// which service account the cell minted. A login that names another principal
+// is reached with that principal's borrowed token (cloudSQLBorrowedLogin), so a
+// store's reader and writer can be two logins of one pod.
+//
+// The caller owns the returned closer, which closes the dialer.
+func cloudSQLPoolConfig(ctx context.Context, connection string, profile ConnectionProfile) (*pgxpool.Config, func(), error) {
+	if err := profile.validate(); err != nil {
+		return nil, nil, err
+	}
+	connection, borrowed, err := cloudSQLLogin(ctx, connection)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -217,7 +278,7 @@ func openCloudSQLPool(ctx context.Context, connection string, profile Connection
 	if err != nil {
 		return nil, nil, fmt.Errorf("parse Postgres capability: %w", err)
 	}
-	dialer, err := newCloudSQLDialer(ctx)
+	dialer, err := newCloudSQLDialer(ctx, borrowed)
 	if err != nil {
 		return nil, nil, fmt.Errorf("start the Cloud SQL connector: %w", err)
 	}
@@ -227,49 +288,68 @@ func openCloudSQLPool(ctx context.Context, connection string, profile Connection
 	poolConfig.ConnConfig.DialFunc = func(ctx context.Context, _, _ string) (net.Conn, error) {
 		return dialer.Dial(ctx, instanceName)
 	}
+	var once sync.Once
+	return poolConfig, func() { once.Do(func() { _ = dialer.Close() }) }, nil
+}
+
+// openDialledPool opens and pings a pool whose dialer closeDialer owns, and
+// returns a closer for both. capability names the pool in an error.
+func openDialledPool(ctx context.Context, poolConfig *pgxpool.Config, closeDialer func(), profile ConnectionProfile, capability string) (*pgxpool.Pool, func(), error) {
+	if capability != "" {
+		capability += " "
+	}
 	pool, err := pgxpool.NewWithConfig(ctx, poolConfig)
 	if err != nil {
-		_ = dialer.Close()
-		return nil, nil, profileConnectionError(profile, fmt.Errorf("open Postgres capability: %w", err))
+		closeDialer()
+		return nil, nil, profileConnectionError(profile, fmt.Errorf("open %sPostgres capability: %w", capability, err))
 	}
 	if err := pool.Ping(ctx); err != nil {
 		pool.Close()
-		_ = dialer.Close()
-		return nil, nil, profileConnectionError(profile, fmt.Errorf("ping Postgres capability: %w", err))
+		closeDialer()
+		return nil, nil, profileConnectionError(profile, fmt.Errorf("ping %sPostgres capability: %w", capability, err))
 	}
 	var once sync.Once
 	return pool, func() {
 		once.Do(func() {
 			pool.Close()
-			_ = dialer.Close()
+			closeDialer()
 		})
 	}, nil
 }
 
-// withWorkloadLogin fills an omitted login with the workload's own and refuses
-// one that names another principal.
-func withWorkloadLogin(ctx context.Context, connection string) (string, error) {
+// cloudSQLLogin fills an omitted login with the workload's own, and returns the
+// borrowed token source of a login that names another principal (nil for the
+// workload's own).
+func cloudSQLLogin(ctx context.Context, connection string) (string, oauth2.TokenSource, error) {
 	u, err := url.Parse(connection)
 	if err != nil {
-		return "", ErrConnectionProfile
+		return "", nil, ErrConnectionProfile
 	}
 	own, err := cloudSQLWorkloadLogin(ctx)
 	if err != nil {
-		return "", fmt.Errorf("%w: %w", ErrExternalIdentity, err)
+		return "", nil, fmt.Errorf("%w: %w", ErrExternalIdentity, err)
 	}
 	if u.User == nil || u.User.Username() == "" {
 		if u.User != nil {
 			if _, hasPassword := u.User.Password(); hasPassword {
-				return "", ErrConnectionProfile
+				return "", nil, ErrConnectionProfile
 			}
 		}
 		u.User = url.User(own)
-		return u.String(), nil
+		return u.String(), nil, nil
 	}
-	if u.User.Username() != own {
-		return "", fmt.Errorf("%w: the connection logs in as %q, but the workload is %q; the connector authenticates only the workload's own login", ErrExternalIdentity, elide(u.User.Username()), own)
+	login := u.User.Username()
+	if login == own {
+		return connection, nil, nil
 	}
-	return connection, nil
+	if !gcpSQLLoginPattern.MatchString(login) {
+		return "", nil, fmt.Errorf("%w: the connection logs in as %q, which is not a Cloud SQL service-account login", ErrExternalIdentity, elide(login))
+	}
+	borrowed, err := cloudSQLBorrowedLogin(ctx, own, login)
+	if err != nil {
+		return "", nil, fmt.Errorf("%w: %w", ErrExternalIdentity, err)
+	}
+	return connection, borrowed, nil
 }
 
 // CloudSQLSocket serves the instance on a private Unix socket for a process
@@ -298,7 +378,7 @@ func CloudSQLSocket(ctx context.Context, parent, instanceName string) (string, f
 		_ = os.RemoveAll(dir)
 		return "", nil, fmt.Errorf("restrict the connector socket directory: %w", err)
 	}
-	dialer, err := newCloudSQLDialer(ctx)
+	dialer, err := newCloudSQLDialer(ctx, nil)
 	if err != nil {
 		_ = os.RemoveAll(dir)
 		return "", nil, fmt.Errorf("start the Cloud SQL connector: %w", err)
