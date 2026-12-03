@@ -145,8 +145,47 @@ A deployment whose connections need more than a URL passes `pool_options` to
 `open_store`, which hands them to `asyncpg.create_pool`: a `password` callable
 for a short-lived token, a `connect` callable for a cloud connector, `ssl`.
 
-`0.0.156` was the only release on psycopg 3. `0.1.0` is on asyncpg, and its
-transaction handles have different methods.
+The default API changed from psycopg 3 to asyncpg in `0.1.0`. Its transaction
+handles have different methods. Since `0.1.2`, existing synchronous psycopg 3
+consumers can use the optional Maintenance API below without changing drivers.
+
+### Synchronous psycopg Maintenance
+
+Install the `psycopg` extra, and import from `codefly_postgres.psycopg`:
+
+```python
+from codefly_postgres.psycopg import open_maintenance
+
+maintenance, close = open_maintenance(connection, "app_retention")
+try:
+    count = maintenance.read(lambda tx: tx.fetchval("SELECT count(*) FROM expired"))
+    maintenance.write(lambda tx: tx.execute("DELETE FROM expired WHERE id = %s", (record_id,)))
+finally:
+    close()
+```
+
+The library opens and owns a thread-safe psycopg pool, qualifies its login and
+NOLOGIN role at startup and in every transaction, clears the same six identity
+settings as async Maintenance, and assumes the role only for the transaction.
+The login must have no elevated role flags or database ownership; the role and
+login must not own an RLS table without FORCE. The same statement checks apply.
+Callback success commits; any exception rolls back. A swallowed SQL failure is
+`TransactionAbortedError`. `with tx.savepoint():` allows a step to fail alone.
+Handles expire when the callback ends, and nested transactions are refused by
+default. No connection or cursor is returned to the application.
+
+Parameters use psycopg's `%s` or `%(name)s` syntax and a sequence or mapping.
+`fetch`, `fetchrow`, and `fetchval` return tuples, one tuple, and one column;
+`execute` returns the command tag. Pool acquisition and connection timeouts are
+five seconds, and statement timeout is 5000 milliseconds by default; the opener
+exposes each explicitly. Pool sizes default to one through four connections.
+
+An async caller may run a **whole operation** with `asyncio.to_thread`.
+Cancelling that await does not cancel its worker: the operation can still commit,
+and its result must be treated as unknown by the cancelled caller. No transaction
+handle should cross threads. A blocking callback has no Python deadline; database
+statements retain their configured timeout. This API is Maintenance only; tenant
+work continues to use Store on asyncpg.
 
 > **Stopgap.** A `git+https` pin is an address, not a published name: it says
 > where the bytes came from and not who released them. The platform's package
