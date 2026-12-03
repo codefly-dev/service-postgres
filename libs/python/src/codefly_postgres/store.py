@@ -529,16 +529,30 @@ def _login(dsn: str, pool_options: dict[str, Any]) -> str | None:
     return pool_options.get("user") or (unquote(parts.username) if parts.username else None) or query.get("user")
 
 
-async def _open_pools(dsns: tuple[str, ...], min_size: int, max_size: int, pool_options: dict[str, Any]) -> list[Any]:
+async def _open_pools(dsns: tuple[str, ...], min_size: int, max_size: int, pool_options: dict[str, Any] | tuple[dict[str, Any], ...]) -> list[Any]:
+    """Open one pool per connection, each with its own options when a tuple
+    of them is given, and close those already open if a later one fails."""
+    per_pool = pool_options if isinstance(pool_options, tuple) else (pool_options,) * len(dsns)
     pools: list[Any] = []
     try:
-        for dsn in dsns:
-            pools.append(await asyncpg.create_pool(dsn, min_size=min_size, max_size=max_size, **pool_options))
+        for dsn, options in zip(dsns, per_pool, strict=True):
+            pools.append(await asyncpg.create_pool(dsn, min_size=min_size, max_size=max_size, **options))
     except BaseException:
         for pool in pools:
             await pool.close()
         raise
     return pools
+
+
+def _effective_pool_options(shared: dict[str, Any], own: dict[str, Any], capability: str) -> dict[str, Any]:
+    """One pool's options: the shared ones and its own, which may not both
+    declare an option. Neither may name the login, which is each URL's."""
+    if "user" in shared or "user" in own:
+        raise ValueError("the login belongs in each connection URL, not in pool options")
+    conflicting = sorted(set(shared) & set(own))
+    if conflicting:
+        raise ValueError(f"{capability} pool options redeclare shared pool options: {', '.join(conflicting)}")
+    return {**shared, **own}
 
 
 async def open_store(
@@ -550,25 +564,35 @@ async def open_store(
     min_size: int = 1,
     max_size: int = 10,
     pool_options: dict[str, Any] | None = None,
+    reader_pool_options: dict[str, Any] | None = None,
+    writer_pool_options: dict[str, Any] | None = None,
     **options: Any,
 ) -> tuple[Store, Callable[[], Awaitable[None]]]:
     """Open the reader's and the writer's asyncpg pool and return the Store
     with the coroutine function that closes both. The two connections must be
     two different logins, and neither may select a startup role.
-    ``pool_options`` goes to ``asyncpg.create_pool`` for both: ``ssl``, a
-    ``password`` callable, a ``connect`` callable. A deployment whose pools
-    differ in more than their URL builds them itself and calls ``Store``."""
+
+    ``pool_options`` goes to ``asyncpg.create_pool`` for both pools: ``ssl``,
+    a ``password`` callable, a ``connect`` callable. ``reader_pool_options``
+    and ``writer_pool_options`` go to one pool each, for what differs between
+    the two logins — each login's own short-lived ``password`` callable, say,
+    since asyncpg calls it without saying which login it is for. An option is
+    declared once: shared, or per pool, never both. No options may name a
+    ``user``, and each pool's effective options are checked for a startup role
+    before either pool opens."""
     roles.validate()
-    pool_options = dict(pool_options or {})
-    if "user" in pool_options:
-        raise ValueError("the login belongs in each connection URL: pool_options is shared by both pools")
-    logins = [_login(connection, pool_options) for connection in (read_only_connection, read_write_connection)]
+    shared = dict(pool_options or {})
+    reader_options = _effective_pool_options(shared, dict(reader_pool_options or {}), "reader")
+    writer_options = _effective_pool_options(shared, dict(writer_pool_options or {}), "writer")
+    logins = [_login(read_only_connection, reader_options), _login(read_write_connection, writer_options)]
     # Each must name its login: one left to PGUSER could be the other's.
     if not logins[0] or not logins[1] or logins[0] == logins[1]:
         raise ValueError("the read-only and the read-write connection must each name a login, and two different ones")
     # Validated before a pool is opened.
     Store(object(), object(), binder, roles, **options)
-    pools = await _open_pools((read_only_connection, read_write_connection), min_size, max_size, pool_options)
+    pools = await _open_pools(
+        (read_only_connection, read_write_connection), min_size, max_size, (reader_options, writer_options)
+    )
 
     async def close() -> None:
         for pool in pools:

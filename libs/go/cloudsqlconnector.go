@@ -242,7 +242,7 @@ func openCloudSQLPool(ctx context.Context, connection string, profile Connection
 	if err != nil {
 		return nil, nil, err
 	}
-	if err := configuration.applyPoolLimit(poolConfig); err != nil {
+	if err := configuration.applyPoolOptions(poolConfig); err != nil {
 		closeDialer()
 		return nil, nil, err
 	}

@@ -14,7 +14,8 @@ library has for the connection itself — connection profiles, cloud identity
 (Cloud SQL connector, Entra tokens), trust anchors, connection policies — nor
 `Factory`. Until it does, a deployment that needs any of those passes
 `pool_options` to `open_store` (a `password` callable, a `connect` callable for
-a cloud connector, `ssl`): the library still opens and owns both pools, which
+a cloud connector, `ssl`; per login with `reader_pool_options` and
+`writer_pool_options`): the library still opens and owns both pools, which
 is what the agent's usage rule `PG-OPEN-001` asks of a consumer.
 
 The driver is asyncpg because that is what the Python services this library is
@@ -202,6 +203,26 @@ codefly-postgres @ git+https://github.com/codefly-dev/service-postgres@libs/pyth
 A deployment whose connections need more than a URL passes `pool_options` to
 `open_store`, which hands them to `asyncpg.create_pool`: a `password` callable
 for a short-lived token, a `connect` callable for a cloud connector, `ssl`.
+
+`pool_options` goes to both pools. What differs between the two logins goes in
+`reader_pool_options` and `writer_pool_options`, one pool each — typically each
+login's own short-lived credential, since asyncpg calls a `password` callable
+without saying which login it is for:
+
+```python
+store, close = await open_store(
+    read_only_dsn, read_write_dsn, binder, access_roles("app_x"),
+    pool_options={"ssl": tls},
+    reader_pool_options={"password": reader_token.current},
+    writer_pool_options={"password": writer_token.current},
+)
+```
+
+An option is declared once, shared or per pool: the same key in both is
+refused rather than silently overridden. No options may name a `user` — the
+login is each URL's — and each pool's effective options are checked for a
+startup role before either pool opens. The two logins must still differ. If
+the second pool fails to start, the first is closed before the error is raised.
 
 The default API changed from psycopg 3 to asyncpg in `0.1.0`. Its transaction
 handles have different methods. Since `0.1.4`, existing synchronous psycopg 3

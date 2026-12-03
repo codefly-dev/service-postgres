@@ -730,6 +730,61 @@ and operation-timeout options. Neither constructor issues a new login credential
 or makes a request writer's credential less privileged. Separate process/secret
 identities must be provisioned by the platform when that isolation is required.
 
+### Switching to a second role inside one maintenance transaction
+
+Some background operations need two authorities in one atomic unit: a
+control-plane role updates an installation while it holds its lock, and a
+worker role, the only one allowed to enqueue a tenant's job, writes that job in
+the same transaction. Splitting it into two transactions loses atomicity;
+`SET ROLE` in application SQL is refused (and would leave the scope settings
+behind). Declare the second role and let the library switch:
+
+```go
+maintenance, closeMaintenance, err := postgres.OpenMaintenance(ctx, connection,
+    "app_control_plane", postgres.WithMaintenanceRoles("app_job_worker"))
+
+err = writer.InTransaction(ctx, func(ctx context.Context, tx postgres.WriteTx) error {
+    if _, err := tx.Exec(ctx, `UPDATE installation SET state = 'queued' WHERE id = $1`, id); err != nil {
+        return err
+    }
+    if err := postgres.AsRole(ctx, tx, "app_job_worker", postgres.Scope{Tenant: organization},
+        func(ctx context.Context, tx postgres.WriteTx) error {
+            _, err := tx.Exec(ctx, `SELECT enqueue_job_message($1)`, payload)
+            return err
+        }); err != nil {
+        return err // rolls back the update and the job together
+    }
+    _, err := tx.Exec(ctx, `INSERT INTO outbox ...`)
+    return err
+})
+```
+
+`WithMaintenanceRoles(roles...)` names the further NOLOGIN application roles
+this Maintenance may switch to. Every new backend qualifies each one exactly as
+it qualifies the maintenance role — not a login, no elevated attribute, not the
+database owner, owning no table whose row security is not forced — and proves
+the login can `SET` to it, so a missing membership fails at `OpenMaintenance`.
+
+`AsRole(ctx, tx, role, scope, fn)` runs `fn` in the same transaction, holding
+the same locks, as `role`, with the tenant and user settings (and their
+aliases) bound to `scope`. When `fn` returns, on success and on error alike,
+the Maintenance's own role is restored and both settings are cleared again.
+AsRole rolls nothing back on its own: return its error from the callback and
+the whole transaction — the work before, inside and after — rolls back. If a
+database error inside `fn` aborted the transaction the restore cannot run;
+AsRole reports that with `ErrRoleTransition`, and every later statement on the
+transaction is refused, so nothing can run under a role that was not restored.
+
+It refuses, with `ErrRoleTransition` and before any SQL, a role that was not
+declared, a call nested inside another `AsRole`, a call after the callback
+returned, and a transaction that is not a write transaction of an
+`OpenMaintenance` (a `NewMaintenance` names no role to restore). The role
+change is the library's statement; what `fn` sends is checked like any other
+`WriteTx` statement, and its handle is refused once `fn` returns. Savepoints
+compose either way. The database still decides what the role may do: a
+statement the second role has no grant for fails, exactly as it would in a
+transaction of its own. Read transactions have no `AsRole`.
+
 `WithReadIsolation(pgx.RepeatableRead)` preserves a consistent snapshot across
 multiple queries. It affects readers only; writers keep the database's default
 and application-owned row locking unless `WithWriteIsolation` says otherwise.
@@ -926,6 +981,19 @@ The maximum must be positive and overrides a URL's `pool_max_conns`; a parsed
 minimum (`pool_min_conns` or `pool_min_idle_conns`) above it is refused.
 Without the option, parsed pool settings remain unchanged. It does not resize
 caller-owned pools supplied to the `New…` constructors.
+
+`WithApplicationName("outbox-relay")` labels every connection of those same
+pools with Postgres's `application_name`, so a worker stays identifiable in
+`pg_stat_activity` and database observability, on every transport including
+`LocalIdentityProxy` and the Cloud SQL connector. The library sets it after
+parsing and validating the URL, so a profile that refuses `application_name`
+in its URL (loopback, mesh, local proxy, pinned authority) still refuses it,
+whatever the option says; where a URL may carry one (`VerifiedTLS`, the
+connector), it must equal the option or opening fails. The name must be 1 to
+63 bytes of printable ASCII with no surrounding spaces (Postgres would
+truncate a longer one silently); anything else is refused before a pool
+opens. It does not relabel caller-owned pools supplied to the `New…`
+constructors.
 
 `pgxpool` connects lazily, so `OpenPool` pings before returning: a wrong
 credential, an unverifiable server or an unreachable address fails at boot,

@@ -114,12 +114,12 @@ def main():
             check=True,
             timeout=120,
         )
-        # Row confinement and pool capacity need the disposable database above.
+        # Row confinement, pool capacity and application names need the disposable database above.
         # Select both by name and fail on any skip: without their DSN variables
         # these regressions otherwise report green without exercising Postgres.
         row_scope_result = subprocess.run(
             ["go", "test", "-race", "-count=1", "-v", "-tags", "controlplaneintegration",
-             "-run", "^(TestSpike|TestRowScope|TestPoolLimit)", *ROW_SCOPE_PACKAGES],
+             "-run", "^(TestSpike|TestRowScope|TestPoolLimit|TestApplicationName)", *ROW_SCOPE_PACKAGES],
             cwd=CHILD,
             env=env,
             check=False,

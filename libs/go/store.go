@@ -151,6 +151,8 @@ type WriteTx interface {
 
 type config struct {
 	maxConnections       int32
+	applicationName      string
+	maintenanceRoles     []string
 	tenantSetting        string
 	tenantSettingAliases []string
 	userSettingAliases   []string
@@ -383,15 +385,23 @@ func (w *Writer) InTransaction(ctx context.Context, fn func(context.Context, Wri
 		return errors.New("write transaction callback is required")
 	}
 	return runTransaction(ctx, w.plan, pgx.ReadWrite, func(ctx context.Context, tx transaction) error {
+		var transition *roleTransition
+		if w.plan.scope.maintenanceRole != "" {
+			transition = &roleTransition{scope: w.plan.scope}
+			defer transition.ended.Store(true)
+		}
 		return fn(ctx, writeTx{tx: tx, tenantSetting: w.plan.scope.tenantSetting,
-			userSetting: w.plan.scope.userSetting, userOnly: w.plan.scope.userOnly, savepoints: new(int)})
+			userSetting: w.plan.scope.userSetting, userOnly: w.plan.scope.userOnly, savepoints: new(int), transition: transition})
 	})
 }
 
 type transactionScope struct {
 	// maintenanceRole is captured by OpenMaintenance; trusted NewMaintenance
 	// compositions retain responsibility for their own role selection.
-	maintenanceRole      string
+	maintenanceRole string
+	// maintenanceRoles are the further roles WithMaintenanceRoles declared,
+	// the only ones AsRole may switch a maintenance transaction to.
+	maintenanceRoles     []string
 	tenantSetting        string
 	tenantSettingAliases []string
 	userSettingAliases   []string
@@ -457,31 +467,48 @@ type writeTx struct {
 	userOnly      bool
 	// savepoints numbers the transaction's savepoints, so nested ones are distinct.
 	savepoints *int
+	// transition is the role-transition state of a Maintenance transaction
+	// opened by OpenMaintenance, and nil everywhere else.
+	transition *roleTransition
+	// live is set on the handle AsRole gives its callback, and cleared when
+	// the callback returns: the handle is refused once the role is restored.
+	live *atomic.Bool
 }
 
 func (w writeTx) Query(ctx context.Context, sql string, arguments ...any) (pgx.Rows, error) {
-	if err := checkStatement(sql); err != nil {
+	if err := w.checkStatement(sql); err != nil {
 		return nil, err
 	}
 	return w.tx.Query(ctx, sql, arguments...)
 }
 
 func (w writeTx) QueryRow(ctx context.Context, sql string, arguments ...any) pgx.Row {
-	if err := checkStatement(sql); err != nil {
+	if err := w.checkStatement(sql); err != nil {
 		return refusedRow{err: err}
 	}
 	return w.tx.QueryRow(ctx, sql, arguments...)
 }
 
 func (w writeTx) Exec(ctx context.Context, sql string, arguments ...any) (pgconn.CommandTag, error) {
-	if err := checkStatement(sql); err != nil {
+	if err := w.checkStatement(sql); err != nil {
 		return pgconn.CommandTag{}, err
 	}
 	return w.tx.Exec(ctx, sql, arguments...)
 }
 
 func (w writeTx) SendBatch(ctx context.Context, batch *pgx.Batch) (pgx.BatchResults, error) {
+	if err := w.usable(); err != nil {
+		return nil, err
+	}
 	return sendBatch(ctx, w.tx, batch)
+}
+
+// checkStatement is the package's statement check, after the handle's own.
+func (w writeTx) checkStatement(sql string) error {
+	if err := w.usable(); err != nil {
+		return err
+	}
+	return checkStatement(sql)
 }
 
 // CopyIntoTemporaryTable exposes pgx's bounded streaming copy path without
@@ -492,6 +519,9 @@ func (w writeTx) CopyIntoTemporaryTable(ctx context.Context, table string, colum
 	table = strings.TrimSpace(table)
 	if ctx == nil || w.tx == nil || table == "" || len(columns) == 0 || source == nil {
 		return 0, errors.New("scoped Postgres temporary copy requires a transaction, context, table, columns, and source")
+	}
+	if err := w.usable(); err != nil {
+		return 0, err
 	}
 	for _, column := range columns {
 		if strings.TrimSpace(column) == "" {
@@ -514,6 +544,9 @@ func (w writeTx) ScopedAdvisoryLock(ctx context.Context, namespace string, compo
 	namespace = strings.TrimSpace(namespace)
 	if ctx == nil || w.tx == nil || w.tenantSetting == "" || namespace == "" {
 		return errors.New("scoped Postgres advisory lock requires a transaction, context, and namespace")
+	}
+	if err := w.usable(); err != nil {
+		return err
 	}
 	encoded, err := json.Marshal(components)
 	if err != nil {
