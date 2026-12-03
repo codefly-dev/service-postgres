@@ -506,6 +506,14 @@ sent on a context that outlives the operation's, so a callback that gave up on
 its deadline still returns a usable connection to the pool; a rollback that
 fails on a live connection is joined to the error that caused it.
 
+`WithRollbackTimeout(duration)` sets the cleanup budget independently of
+`WithOperationTimeout`. It defaults to five seconds and must be positive.
+Cleanup keeps that budget even after the caller is cancelled or the operation
+deadline expires, including on a panic and during `Store.VerifyRoles`. For
+example, a service with ten seconds for work and two for cleanup opens its
+Store or Maintenance with `WithOperationTimeout(10*time.Second)` and
+`WithRollbackTimeout(2*time.Second)`.
+
 **Statements that would end the transaction are refused, not sent.** `COMMIT`,
 `ROLLBACK`, `BEGIN`, `SAVEPOINT`, `RELEASE`, `DISCARD`, `SET [LOCAL] ROLE`,
 `SET SESSION AUTHORIZATION` and `RESET ROLE` / `RESET ALL` through `Query`,

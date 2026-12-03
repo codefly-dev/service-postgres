@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -482,7 +483,7 @@ func (s *Store) VerifyRoles(ctx context.Context) error {
 			if role == "" {
 				continue
 			}
-			if err := assumeRole(ctx, pool.beginner, role); err != nil {
+			if err := assumeRole(ctx, pool.beginner, role, s.config.rollbackTimeout); err != nil {
 				failures = append(failures, fmt.Errorf("the %s login and role %q: %w", pool.name, role, err))
 			}
 		}
@@ -490,14 +491,14 @@ func (s *Store) VerifyRoles(ctx context.Context) error {
 	return errors.Join(failures...)
 }
 
-func assumeRole(ctx context.Context, beginner transactionBeginner, role string) error {
+func assumeRole(ctx context.Context, beginner transactionBeginner, role string, timeout time.Duration) error {
 	tx, err := beginner.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
 	if err != nil {
 		return fmt.Errorf("begin Postgres role verification: %w", err)
 	}
 	_, err = tx.Exec(ctx, `SELECT set_config('role', $1, true)`, role)
 	err = roleRefusal(err)
-	return errors.Join(err, rollbackTransaction(ctx, tx))
+	return errors.Join(err, rollbackTransaction(ctx, tx, timeout))
 }
 
 type capabilityContextKey struct{}
