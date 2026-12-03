@@ -77,6 +77,13 @@ type RuntimeAccess struct {
 // runtime holds a per-database advisory lock for the transaction's duration,
 // and external-identity callers must do the same.
 func ReconcileRuntimeAccess(ctx context.Context, tx *sql.Tx, access RuntimeAccess) error {
+	return reconcileRuntimeAccess(ctx, tx, access, true)
+}
+
+// Additional password logins reconcile only their own privileges. The primary
+// pair has already qualified and reconciled the reader; repeating that half
+// would incorrectly treat a legacy reader login as the primary writer.
+func reconcileRuntimeAccess(ctx context.Context, tx *sql.Tx, access RuntimeAccess, includeReader bool) error {
 	if ctx == nil {
 		return errors.New("runtime-access context is required")
 	}
@@ -101,10 +108,14 @@ func ReconcileRuntimeAccess(ctx context.Context, tx *sql.Tx, access RuntimeAcces
 	}
 
 	databaseStatements := []string{
-		`REVOKE ALL PRIVILEGES ON DATABASE ` + database + ` FROM ` + readOnly,
 		`REVOKE ALL PRIVILEGES ON DATABASE ` + database + ` FROM ` + readWrite,
-		`GRANT CONNECT ON DATABASE ` + database + ` TO ` + readOnly,
 		`GRANT CONNECT ON DATABASE ` + database + ` TO ` + readWrite,
+	}
+	if includeReader {
+		databaseStatements = append(databaseStatements,
+			`REVOKE ALL PRIVILEGES ON DATABASE `+database+` FROM `+readOnly,
+			`GRANT CONNECT ON DATABASE `+database+` TO `+readOnly,
+		)
 	}
 	for _, statement := range databaseStatements {
 		if _, err := tx.ExecContext(ctx, statement); err != nil {
@@ -116,20 +127,24 @@ func ReconcileRuntimeAccess(ctx context.Context, tx *sql.Tx, access RuntimeAcces
 		schema := pq.QuoteIdentifier(schemaName)
 		statements := []string{
 			`REVOKE CREATE ON SCHEMA ` + schema + ` FROM PUBLIC`,
-			`REVOKE ALL PRIVILEGES ON SCHEMA ` + schema + ` FROM ` + readOnly,
 			`REVOKE ALL PRIVILEGES ON SCHEMA ` + schema + ` FROM ` + readWrite,
-			`GRANT USAGE ON SCHEMA ` + schema + ` TO ` + readOnly,
 			`GRANT USAGE ON SCHEMA ` + schema + ` TO ` + readWrite,
-			`REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA ` + schema + ` FROM ` + readOnly,
 			`REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA ` + schema + ` FROM ` + readWrite,
-			`REVOKE ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA ` + schema + ` FROM ` + readOnly,
 			`REVOKE ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA ` + schema + ` FROM ` + readWrite,
-			`ALTER DEFAULT PRIVILEGES FOR ROLE ` + owner + ` IN SCHEMA ` + schema + ` REVOKE ALL ON TABLES FROM ` + readOnly,
 			`ALTER DEFAULT PRIVILEGES FOR ROLE ` + owner + ` IN SCHEMA ` + schema + ` REVOKE ALL ON TABLES FROM ` + readWrite,
-			`ALTER DEFAULT PRIVILEGES FOR ROLE ` + owner + ` IN SCHEMA ` + schema + ` REVOKE ALL ON SEQUENCES FROM ` + readOnly,
 			`ALTER DEFAULT PRIVILEGES FOR ROLE ` + owner + ` IN SCHEMA ` + schema + ` REVOKE ALL ON SEQUENCES FROM ` + readWrite,
 		}
-		if !access.ReconcileReadOnlyRoleMemberships {
+		if includeReader {
+			statements = append(statements,
+				`REVOKE ALL PRIVILEGES ON SCHEMA `+schema+` FROM `+readOnly,
+				`GRANT USAGE ON SCHEMA `+schema+` TO `+readOnly,
+				`REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA `+schema+` FROM `+readOnly,
+				`REVOKE ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA `+schema+` FROM `+readOnly,
+				`ALTER DEFAULT PRIVILEGES FOR ROLE `+owner+` IN SCHEMA `+schema+` REVOKE ALL ON TABLES FROM `+readOnly,
+				`ALTER DEFAULT PRIVILEGES FOR ROLE `+owner+` IN SCHEMA `+schema+` REVOKE ALL ON SEQUENCES FROM `+readOnly,
+			)
+		}
+		if includeReader && !access.ReconcileReadOnlyRoleMemberships {
 			statements = append(statements,
 				`GRANT SELECT ON ALL TABLES IN SCHEMA `+schema+` TO `+readOnly,
 				`ALTER DEFAULT PRIVILEGES FOR ROLE `+owner+` IN SCHEMA `+schema+` GRANT SELECT ON TABLES TO `+readOnly,
@@ -149,7 +164,7 @@ func ReconcileRuntimeAccess(ctx context.Context, tx *sql.Tx, access RuntimeAcces
 			}
 		}
 	}
-	if access.ReconcileReadOnlyRoleMemberships {
+	if includeReader && access.ReconcileReadOnlyRoleMemberships {
 		for _, role := range access.ReadOnlyRoles {
 			if err := ensureReaderRole(ctx, tx, access, role); err != nil {
 				return err
