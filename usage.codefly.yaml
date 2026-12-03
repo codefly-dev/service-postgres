@@ -62,27 +62,31 @@ rules:
       - "**/tests/**"
 
   - id: PG-POOL-001
-    title: Do not build a Factory or Maintenance from a pool you made
+    title: Do not build a Factory, Store or Maintenance from a pool you made
     severity: warn
     since: 0.0.153
     rationale: >-
-      NewFactory, NewMaintenance and OpenPool exist for tests and for trusted
+      NewFactory, NewStore and NewMaintenance exist for tests and for trusted
       compositions that already hold a qualified pool. None of them checks the
       role behind the pool, and the restricted-session and connection-policy
       options do not reach a pool the caller built, so its owner is the only
-      thing standing between it and a privileged login.
+      thing standing between it and a privileged login. OpenPool is not one of
+      them: it opens one authenticated pool through the library's transport and
+      credential, for a service that owns its own tenancy or for work that is
+      not a transaction on a table.
     do: >-
-      Use postgres.Open for request work and postgres.OpenMaintenance for
-      background work. Both own their pools and qualify every connection.
+      Use postgres.OpenStore (or postgres.Open) for request work and
+      postgres.OpenMaintenance for background work. They own their pools and
+      qualify every connection. Use postgres.OpenPool for a pool that is neither.
     dont: >-
-      Call NewFactory, NewMaintenance or OpenPool from application code.
+      Call NewFactory, NewStore or NewMaintenance from application code.
     docs: libs/go/README.md
     detect:
       - language: go
         forbid-call:
           - github.com/codefly-dev/service-postgres/libs/go.NewFactory
+          - github.com/codefly-dev/service-postgres/libs/go.NewStore
           - github.com/codefly-dev/service-postgres/libs/go.NewMaintenance
-          - github.com/codefly-dev/service-postgres/libs/go.OpenPool
         # The library's path ends in "go"; its package is postgres.
         names:
           github.com/codefly-dev/service-postgres/libs/go: postgres

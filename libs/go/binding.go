@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"sync"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -337,13 +336,9 @@ func OpenStore(
 	if err := roles.validate(); err != nil {
 		return nil, nil, err
 	}
-	readerPool, writerPool, configuration, err := openCapabilityPools(ctx, readOnlyConnection, readWriteConnection, options...)
+	readerPool, writerPool, closePools, configuration, err := openCapabilityPools(ctx, readOnlyConnection, readWriteConnection, options...)
 	if err != nil {
 		return nil, nil, err
-	}
-	closePools := func() {
-		readerPool.Close()
-		writerPool.Close()
 	}
 	for _, pool := range []*pgxpool.Pool{readerPool, writerPool} {
 		if pool.Config().ConnConfig.RuntimeParams["role"] != "" {
@@ -356,8 +351,7 @@ func OpenStore(
 		closePools()
 		return nil, nil, profileConnectionError(configuration.readerProfile, profileConnectionError(configuration.writerProfile, err))
 	}
-	var closeOnce sync.Once
-	return store, func() { closeOnce.Do(closePools) }, nil
+	return store, closePools, nil
 }
 
 // NewStore binds preconfigured pools at a trusted composition boundary, like

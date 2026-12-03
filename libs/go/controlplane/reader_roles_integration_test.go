@@ -108,7 +108,7 @@ func TestDelegatedReaderRolesTransitions(t *testing.T) {
  CREATE ROLE app_reader_child NOLOGIN;
  `)
 	fixtureSQL(t, bootstrap, "CREATE ROLE app_reader_elevated NOLOGIN BYPASSRLS; GRANT app_reader_elevated TO app_reader_child")
-	for _, role := range []string{"missing_reader", "reader_login", "reader_owner", "reader_writer_group", "app_reader_write", "app_reader_noinherit", "app_reader_column_write", "app_reader_create", "app_reader_elevated", "app_reader_child"} {
+	for _, role := range []string{"reader_login", "reader_owner", "reader_writer_group", "app_reader_write", "app_reader_noinherit", "app_reader_column_write", "app_reader_create", "app_reader_elevated", "app_reader_child"} {
 		candidate := access
 		candidate.ReadOnlyRoles = []string{role}
 		if err := reconcileFixture(owner, candidate); err == nil {
@@ -140,5 +140,45 @@ func TestDelegatedReaderRolesTransitions(t *testing.T) {
 	denied(reader, "reader_group", "SELECT * FROM unscoped")
 	if fixtureValue(t, owner, "SELECT has_table_privilege('reader_group','unscoped','SELECT')::text") != "false" {
 		t.Fatal("empty delegation restored blanket SELECT")
+	}
+
+	// A declared reader no migration created is the agent's: NOLOGIN, SELECT on
+	// the runtime schemas now and on every table the owner creates later, and
+	// nothing that writes. It still passes the same reader judgement.
+	access.ReadOnlyRoles = []string{"agent_reader"}
+	for n := 0; n < 2; n++ {
+		if err := reconcileFixture(owner, access); err != nil {
+			t.Fatalf("an undeclared reader role, reconciliation %d: %v", n, err)
+		}
+	}
+	fixtureSQL(t, owner, "CREATE TABLE after_agent_reader(value text)")
+	for _, table := range []string{"scoped", "unscoped", "after_agent_reader"} {
+		if fixtureValue(t, owner, "SELECT has_table_privilege('agent_reader',"+pq.QuoteLiteral(table)+",'SELECT')::text") != "true" {
+			t.Fatal("the agent's reader cannot SELECT", table)
+		}
+		if fixtureValue(t, owner, "SELECT has_table_privilege('agent_reader',"+pq.QuoteLiteral(table)+",'INSERT,UPDATE,DELETE,TRUNCATE')::text") != "false" {
+			t.Fatal("the agent's reader may write", table)
+		}
+	}
+	if fixtureValue(t, owner, "SELECT (rolcanlogin OR rolinherit OR rolbypassrls OR rolsuper)::text FROM pg_roles WHERE rolname='agent_reader'") != "false" {
+		t.Fatal("the agent's reader is not a NOLOGIN, NOINHERIT, NOBYPASSRLS group")
+	}
+	if fixtureValue(t, owner, "SELECT pg_has_role('reader_owner','agent_reader','USAGE')::text") != "true" {
+		t.Fatal("the owner cannot assume the agent's reader, as it can every application role")
+	}
+	if fixtureValue(t, owner, "SELECT pg_has_role('reader_login','agent_reader','MEMBER')::text") != "true" {
+		t.Fatal("the read-only login was not delegated the agent's reader")
+	}
+	for _, statement := range []string{"INSERT INTO unscoped VALUES ('bad')", "SET ROLE reader_writer_group", "CREATE TABLE forbidden(id int)"} {
+		denied(reader, "agent_reader", statement)
+	}
+	// One the migrations created is theirs: left exactly as they made it.
+	fixtureSQL(t, owner, "CREATE ROLE migrated_reader NOLOGIN; GRANT USAGE ON SCHEMA public TO migrated_reader; GRANT SELECT ON scoped TO migrated_reader")
+	access.ReadOnlyRoles = []string{"migrated_reader"}
+	if err := reconcileFixture(owner, access); err != nil {
+		t.Fatal(err)
+	}
+	if fixtureValue(t, owner, "SELECT has_table_privilege('migrated_reader','unscoped','SELECT')::text") != "false" {
+		t.Fatal("the agent widened a reader role a migration created")
 	}
 }

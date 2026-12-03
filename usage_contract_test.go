@@ -141,8 +141,10 @@ func TestEveryDetectableRuleCatchesAViolationAndPassesTheLibrary(t *testing.T) {
 			complying: file{path: "store/open.go", imports: []string{library, "github.com/jackc/pgx/v5"}, calls: []string{"postgres.Open", "factory.Reader", "reader.InTransaction", "tx.Query"}},
 		},
 		"PG-POOL-001": {
-			violating: file{path: "store/open.go", imports: []string{library}, calls: []string{"postgres.NewFactory"}},
-			complying: file{path: "store/open.go", imports: []string{library}, calls: []string{"postgres.Open", "postgres.OpenMaintenance", "postgres.WithRestrictedSession"}},
+			violating: file{path: "store/open.go", imports: []string{library}, calls: []string{"postgres.NewStore"}},
+			// OpenPool is the library's own pool, for a service that owns its
+			// tenancy or for work that is not a transaction on a table.
+			complying: file{path: "store/open.go", imports: []string{library}, calls: []string{"postgres.OpenStore", "postgres.OpenMaintenance", "postgres.OpenPool", "postgres.WithRestrictedSession"}},
 		},
 		"PG-MIGRATE-001": {
 			violating: file{path: "cmd/server/main.go", imports: []string{library + "/migrationtest"}, calls: []string{"migrationtest.OpenControlPlane"}},

@@ -13,6 +13,7 @@ import (
 
 	"cloud.google.com/go/cloudsqlconn"
 	"github.com/jackc/pgx/v5"
+	"golang.org/x/oauth2"
 )
 
 const testInstance = "obin-test-data:us-east1:obin-test-shared"
@@ -25,6 +26,9 @@ type fakeCloudSQLDialer struct {
 	options   int
 	closed    int
 	forward   string
+	// logins is the login each dialer was built for: "" for the workload's
+	// own, else the login whose borrowed token it authenticates with.
+	logins []string
 }
 
 func (f *fakeCloudSQLDialer) Dial(ctx context.Context, instance string, options ...cloudsqlconn.DialOption) (net.Conn, error) {
@@ -46,12 +50,37 @@ func (f *fakeCloudSQLDialer) Close() error {
 	return nil
 }
 
+// borrowedLoginToken is the fake's borrowed token source: it names the login
+// it stands for, so a test reads which login a dialer authenticates.
+type borrowedLoginToken struct{ login string }
+
+func (b borrowedLoginToken) Token() (*oauth2.Token, error) {
+	return &oauth2.Token{AccessToken: "borrowed:" + b.login}, nil
+}
+
 func withFakeConnector(t *testing.T, dialer *fakeCloudSQLDialer, login string) {
 	t.Helper()
-	previousDialer, previousLogin := newCloudSQLDialer, cloudSQLWorkloadLogin
-	newCloudSQLDialer = func(context.Context) (cloudSQLDialer, error) { return dialer, nil }
+	previousDialer, previousLogin, previousBorrowed := newCloudSQLDialer, cloudSQLWorkloadLogin, cloudSQLBorrowedLogin
+	newCloudSQLDialer = func(_ context.Context, tokens oauth2.TokenSource) (cloudSQLDialer, error) {
+		dialer.mu.Lock()
+		defer dialer.mu.Unlock()
+		name := ""
+		if tokens != nil {
+			name = tokens.(borrowedLoginToken).login
+		}
+		dialer.logins = append(dialer.logins, name)
+		return dialer, nil
+	}
 	cloudSQLWorkloadLogin = func(context.Context) (string, error) { return login, nil }
-	t.Cleanup(func() { newCloudSQLDialer, cloudSQLWorkloadLogin = previousDialer, previousLogin })
+	cloudSQLBorrowedLogin = func(_ context.Context, own, borrowed string) (oauth2.TokenSource, error) {
+		if own != login {
+			t.Errorf("borrowed %s as %s, want as the workload %s", borrowed, own, login)
+		}
+		return borrowedLoginToken{login: borrowed}, nil
+	}
+	t.Cleanup(func() {
+		newCloudSQLDialer, cloudSQLWorkloadLogin, cloudSQLBorrowedLogin = previousDialer, previousLogin, previousBorrowed
+	})
 }
 
 func connectorProfile() ConnectionProfile {
@@ -127,13 +156,19 @@ func TestCloudSQLConnectorURLCarriesALoginAndADatabaseOnly(t *testing.T) {
 	}
 }
 
-func TestCloudSQLConnectorIsOpenedByOpenPoolOnly(t *testing.T) {
+func TestCloudSQLConnectorIsBothCapabilitiesOrNeither(t *testing.T) {
 	plain := ConnectionProfile{Transport: MeshProtected}
 	if _, err := configured(WithConnectionProfiles(connectorProfile(), plain)); !errors.Is(err, ErrConnectionProfile) {
-		t.Fatalf("Open accepted the connector without wiring it: %v", err)
+		t.Fatalf("a connector reader beside a meshed writer was accepted: %v", err)
 	}
-	if _, err := configured(WithMaintenanceConnectionProfile(connectorProfile())); !errors.Is(err, ErrConnectionProfile) {
-		t.Fatalf("OpenMaintenance accepted the connector without wiring it: %v", err)
+	if _, err := configured(WithConnectionProfiles(plain, connectorProfile())); !errors.Is(err, ErrConnectionProfile) {
+		t.Fatalf("a meshed reader beside a connector writer was accepted: %v", err)
+	}
+	if _, err := configured(WithConnectionProfiles(connectorProfile(), connectorProfile())); err != nil {
+		t.Fatalf("a reader and a writer both through the connector were refused: %v", err)
+	}
+	if _, err := configured(WithMaintenanceConnectionProfile(connectorProfile())); err != nil {
+		t.Fatalf("a maintenance capability through the connector was refused: %v", err)
 	}
 }
 
@@ -158,30 +193,107 @@ func TestCloudSQLConnectorRequiresTheCloudSQLIdentity(t *testing.T) {
 	}
 }
 
-func TestCloudSQLConnectorLogsInAsTheWorkloadOnly(t *testing.T) {
+func TestCloudSQLConnectorReachesAnotherLoginWithItsBorrowedToken(t *testing.T) {
 	cleanProfileEnvironment(t)
 	dialer := &fakeCloudSQLDialer{}
 	withFakeConnector(t, dialer, "svc@obin-test-data.iam")
 	ctx := context.Background()
-	_, _, err := OpenPool(ctx, "postgres://other%40obin-test-data.iam@/records", connectorProfile(), WithExternalIdentity(IssuerGCPCloudSQL))
-	if !errors.Is(err, ErrExternalIdentity) || !strings.Contains(err.Error(), "own login") {
-		t.Fatalf("another principal's login was attempted: %v", err)
+	_, _, err := OpenPool(ctx, "postgres://not-a-service-account@/records", connectorProfile(), WithExternalIdentity(IssuerGCPCloudSQL))
+	if !errors.Is(err, ErrExternalIdentity) || !strings.Contains(err.Error(), "not a Cloud SQL service-account login") {
+		t.Fatalf("a login that is no service account was attempted: %v", err)
+	}
+	if len(dialer.logins) != 0 {
+		t.Fatalf("a dialer was built for a refused login: %v", dialer.logins)
+	}
+
+	// Another principal's login is dialled with its borrowed token. The fake
+	// refuses, so the boot fails as unavailable and releases the connector.
+	_, _, err = OpenPool(ctx, "postgres://reader%40obin-test-data.iam@/records", connectorProfile(), WithExternalIdentity(IssuerGCPCloudSQL))
+	if !errors.Is(err, ErrConnectionUnavailable) {
+		t.Fatalf("a refused dial reported %v", err)
+	}
+	if len(dialer.logins) != 1 || dialer.logins[0] != "reader@obin-test-data.iam" || dialer.closed != 1 {
+		t.Fatalf("dialers %v, closed %d times; want one for the borrowed login, closed once", dialer.logins, dialer.closed)
 	}
 
 	// An omitted login is the workload's own, and the instance is dialled by
-	// name over private IP. The fake refuses, so the boot fails as unavailable
-	// and releases the connector.
+	// name over private IP.
 	_, _, err = OpenPool(ctx, "postgres:///records", connectorProfile(), WithExternalIdentity(IssuerGCPCloudSQL))
 	if !errors.Is(err, ErrConnectionUnavailable) {
 		t.Fatalf("a refused dial reported %v", err)
 	}
 	// Zero per-dial options: the dialer's defaults decide the transport, and no
 	// dial can widen them (a per-dial public-IP option would override them).
-	if len(dialer.instances) == 0 || dialer.instances[0] != testInstance || dialer.options != 0 {
-		t.Fatalf("dialled %v with %d per-dial options, want %s through the dialer's defaults alone", dialer.instances, dialer.options, testInstance)
+	if dialer.logins[1] != "" || dialer.instances[len(dialer.instances)-1] != testInstance || dialer.options != 0 {
+		t.Fatalf("dialled %v as %q with %d per-dial options, want %s as the workload through the dialer's defaults alone", dialer.instances, dialer.logins[1], dialer.options, testInstance)
 	}
-	if dialer.closed != 1 {
-		t.Fatalf("connector closed %d times after a failed boot", dialer.closed)
+	if dialer.closed != 2 {
+		t.Fatalf("connector closed %d times after two failed boots", dialer.closed)
+	}
+}
+
+func TestCloudSQLConnectorOpensAStoreOnTwoLoginsOfOnePod(t *testing.T) {
+	cleanProfileEnvironment(t)
+	ctx := context.Background()
+	options := []Option{
+		WithExternalIdentity(IssuerGCPCloudSQL),
+		WithConnectionProfiles(connectorProfile(), connectorProfile()),
+	}
+	roles := AccessRoles("records")
+	binder := FixedBinder(Binding{})
+
+	t.Run("one login is refused before anything is dialled", func(t *testing.T) {
+		dialer := &fakeCloudSQLDialer{}
+		withFakeConnector(t, dialer, "svc@obin-test-data.iam")
+		_, _, err := OpenStore(ctx, "postgres:///records", "postgres:///records", binder, roles, options...)
+		if err == nil || !strings.Contains(err.Error(), "distinct database roles") {
+			t.Fatalf("a reader and a writer on the workload's one login were accepted: %v", err)
+		}
+		if len(dialer.instances) != 0 || dialer.closed != len(dialer.logins) {
+			t.Fatalf("dialled %v; closed %d of %d dialers", dialer.instances, dialer.closed, len(dialer.logins))
+		}
+	})
+	t.Run("the reader borrows, the writer is the workload", func(t *testing.T) {
+		dialer := &fakeCloudSQLDialer{}
+		withFakeConnector(t, dialer, "svc@obin-test-data.iam")
+		_, _, err := OpenStore(ctx, "postgres://reader%40obin-test-data.iam@/records", "postgres:///records", binder, roles, options...)
+		if !errors.Is(err, ErrConnectionUnavailable) {
+			t.Fatalf("a refused dial reported %v", err)
+		}
+		if len(dialer.logins) != 2 || dialer.logins[0] != "reader@obin-test-data.iam" || dialer.logins[1] != "" {
+			t.Fatalf("dialers %v, want the reader's borrowed login then the workload's own", dialer.logins)
+		}
+		if dialer.closed != 2 {
+			t.Fatalf("closed %d of 2 dialers after a failed boot", dialer.closed)
+		}
+	})
+	t.Run("the identity is the connector's", func(t *testing.T) {
+		dialer := &fakeCloudSQLDialer{}
+		withFakeConnector(t, dialer, "svc@obin-test-data.iam")
+		_, _, err := OpenStore(ctx, "postgres://reader%40obin-test-data.iam@/records", "postgres:///records", binder, roles,
+			WithConnectionProfiles(connectorProfile(), connectorProfile()))
+		if !errors.Is(err, ErrExternalIdentity) || len(dialer.logins) != 0 {
+			t.Fatalf("opened through the connector with no identity: %v, dialers %v", err, dialer.logins)
+		}
+	})
+}
+
+func TestCloudSQLConnectorOpensMaintenance(t *testing.T) {
+	cleanProfileEnvironment(t)
+	ctx := context.Background()
+	dialer := &fakeCloudSQLDialer{}
+	withFakeConnector(t, dialer, "svc@obin-test-data.iam")
+	_, _, err := OpenMaintenance(ctx, "postgres://drainer%40obin-test-data.iam@/records", "app_records_drain",
+		WithExternalIdentity(IssuerGCPCloudSQL), WithMaintenanceConnectionProfile(connectorProfile()))
+	if !errors.Is(err, ErrConnectionUnavailable) {
+		t.Fatalf("a refused dial reported %v", err)
+	}
+	if len(dialer.logins) != 1 || dialer.logins[0] != "drainer@obin-test-data.iam" || dialer.closed != 1 {
+		t.Fatalf("dialers %v, closed %d times; want the maintenance login's, closed once", dialer.logins, dialer.closed)
+	}
+	if _, _, err := OpenMaintenance(ctx, "postgres:///records", "app_records_drain",
+		WithMaintenanceConnectionProfile(connectorProfile())); !errors.Is(err, ErrExternalIdentity) {
+		t.Fatalf("maintenance opened through the connector with no identity: %v", err)
 	}
 }
 

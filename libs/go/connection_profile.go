@@ -116,8 +116,8 @@ func WithConnectionProfiles(reader, writer ConnectionProfile) Option {
 		if err := writer.validate(); err != nil {
 			return err
 		}
-		if reader.Transport == CloudSQLConnector || writer.Transport == CloudSQLConnector {
-			return errConnectorOpenPoolOnly
+		if (reader.Transport == CloudSQLConnector) != (writer.Transport == CloudSQLConnector) {
+			return errConnectorMixed
 		}
 		c.readerProfile, c.writerProfile = reader, writer
 		return nil
@@ -130,9 +130,6 @@ func WithMaintenanceConnectionProfile(profile ConnectionProfile) Option {
 	return func(c *config) error {
 		if err := profile.validate(); err != nil {
 			return err
-		}
-		if profile.Transport == CloudSQLConnector {
-			return errConnectorOpenPoolOnly
 		}
 		c.maintenanceProfile = profile
 		return nil
