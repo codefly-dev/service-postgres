@@ -875,6 +875,15 @@ also re-decided the transport, the trust anchor and the credential, each of
 which this package already decides. This is the primitive underneath the other
 two, exposed, so adopting the library is one call rather than a redesign.
 
+`WithMaxConnections(8)` bounds each pool opened by `OpenPool`, `Open`,
+`OpenStore` or `OpenMaintenance`, including Cloud SQL connector pools. Pool
+sizing is independent of transport: mesh, loopback and local-proxy URLs keep
+refusing pool parameters, while this option sets the limit after validation.
+The maximum must be positive and overrides a URL's `pool_max_conns`; a parsed
+minimum (`pool_min_conns` or `pool_min_idle_conns`) above it is refused.
+Without the option, parsed pool settings remain unchanged. It does not resize
+caller-owned pools supplied to the `New…` constructors.
+
 `pgxpool` connects lazily, so `OpenPool` pings before returning: a wrong
 credential, an unverifiable server or an unreachable address fails at boot,
 where it is a deployment fault, rather than at the first query, where it reads

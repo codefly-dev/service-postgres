@@ -114,22 +114,24 @@ def main():
             check=True,
             timeout=120,
         )
-        # Row confinement: the Postgres behaviours the Binding leans on. Every
-        # one of these skips without ROW_SCOPE_TEST_DSN, so they are selected by
-        # name here and a skip is a failure of this script, not a green run.
-        row_scope = subprocess.run(
+        # Row confinement and pool capacity need the disposable database above.
+        # Select both by name and fail on any skip: without their DSN variables
+        # these regressions otherwise report green without exercising Postgres.
+        row_scope_result = subprocess.run(
             ["go", "test", "-race", "-count=1", "-v", "-tags", "controlplaneintegration",
-             "-run", "^(TestSpike|TestRowScope)", *ROW_SCOPE_PACKAGES],
+             "-run", "^(TestSpike|TestRowScope|TestPoolLimit)", *ROW_SCOPE_PACKAGES],
             cwd=CHILD,
             env=env,
-            check=True,
+            check=False,
             timeout=600,
             text=True,
             stdout=subprocess.PIPE,
-        ).stdout
+        )
+        row_scope = row_scope_result.stdout
         print(row_scope, flush=True)
+        row_scope_result.check_returncode()
         if "--- SKIP" in row_scope or "--- PASS" not in row_scope:
-            raise RuntimeError("a row-confinement test skipped on the fixture that exists to run it")
+            raise RuntimeError("a row-confinement or pool-capacity test skipped on its fixture")
         subprocess.run(
             [
                 "go",

@@ -106,6 +106,10 @@ func OpenMaintenance(ctx context.Context, connection, applicationRole string, op
 		}
 		return nil, nil, errors.New("invalid maintenance Postgres connection")
 	}
+	if err := c.applyPoolLimit(pc); err != nil {
+		closeDialer()
+		return nil, nil, err
+	}
 	if role := pc.ConnConfig.RuntimeParams["role"]; role != "" && role != applicationRole {
 		closeDialer()
 		return nil, nil, errors.New("maintenance application role conflicts with connection")
