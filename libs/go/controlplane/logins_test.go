@@ -19,8 +19,15 @@ func TestPasswordAccessRefusesMissingPasswordsAndCollidingLogins(t *testing.T) {
 		"no read-only password":  func(a *PasswordAccess) { a.ReadOnlyPassword = "" },
 		"no read-write password": func(a *PasswordAccess) { a.ReadWritePassword = "" },
 		"login without password": func(a *PasswordAccess) { a.Logins = []PasswordLogin{{Role: "store_maintenance"}} },
-		"login is the owner":     func(a *PasswordAccess) { a.Logins = []PasswordLogin{{Role: "owner", Password: "x"}} },
-		"login is read-write":    func(a *PasswordAccess) { a.Logins = []PasswordLogin{{Role: "store_rw", Password: "x"}} },
+		"login is a reader application role": func(a *PasswordAccess) {
+			a.ReadOnlyRoles = []string{"app_reader"}
+			a.Logins = []PasswordLogin{{Role: "app_reader", Password: "x"}}
+		},
+		"login is another login's application role": func(a *PasswordAccess) {
+			a.Logins = []PasswordLogin{{Role: "one", Password: "x", ReadWriteRoles: []string{"two"}}, {Role: "two", Password: "y"}}
+		},
+		"login is the owner":  func(a *PasswordAccess) { a.Logins = []PasswordLogin{{Role: "owner", Password: "x"}} },
+		"login is read-write": func(a *PasswordAccess) { a.Logins = []PasswordLogin{{Role: "store_rw", Password: "x"}} },
 		"duplicate logins": func(a *PasswordAccess) {
 			a.Logins = []PasswordLogin{{Role: "store_m", Password: "x"}, {Role: "store_m", Password: "y"}}
 		},

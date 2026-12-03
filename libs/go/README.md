@@ -324,6 +324,10 @@ which is `NOINHERIT` and holds no table grant. Two things to know there:
   login explicitly selects one per transaction and receives no direct table
   grants. An empty list grants no reader role. An agent version that predates
   this setting requires a separate delegated login for Store reads.
+  Existing named reader logins may remain during a rolling upgrade and
+  delegate the same validated reader role. Password reconciliation qualifies
+  the primary reader/writer pair once, then reconciles each additional login's
+  own grants; it does not reinterpret a legacy reader as the primary writer.
 
 ### A store that has two roles
 

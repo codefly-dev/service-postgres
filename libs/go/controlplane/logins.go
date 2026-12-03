@@ -74,7 +74,7 @@ func ReconcilePasswordAccess(ctx context.Context, tx *sql.Tx, access PasswordAcc
 			}
 		}
 		// Each login's memberships are its own: reconciling one never touches another's.
-		if err := ReconcileRuntimeAccess(ctx, tx, RuntimeAccess{
+		runtime := RuntimeAccess{
 			Database:                          access.Database,
 			OwnerRole:                         access.OwnerRole,
 			ReadOnlyRole:                      access.ReadOnlyRole,
@@ -84,7 +84,12 @@ func ReconcilePasswordAccess(ctx context.Context, tx *sql.Tx, access PasswordAcc
 			Schemas:                           access.Schemas,
 			ReadWriteRoles:                    login.ReadWriteRoles,
 			ReconcileReadWriteRoleMemberships: true,
-		}); err != nil {
+		}
+		if i > 0 {
+			runtime.ReadOnlyRoles = nil
+			runtime.ReconcileReadOnlyRoleMemberships = false
+		}
+		if err := reconcileRuntimeAccess(ctx, tx, runtime, i == 0); err != nil {
 			return fmt.Errorf("cannot reconcile the %s login's grants: %w", login.Role, err)
 		}
 		// After the reconciliation, in its transaction: the membership the default
@@ -101,6 +106,18 @@ func validatePasswordAccess(access PasswordAccess) error {
 		return errors.New("password access requires the read-only and read-write passwords")
 	}
 	seen := map[string]bool{access.OwnerRole: true, access.ReadOnlyRole: true, access.ReadWriteRole: true}
+	// An application role cannot also be provisioned as a LOGIN, including one
+	// shared by the managed and legacy readers.
+	for _, roles := range [][]string{access.ReadOnlyRoles, access.ReadWriteRoles} {
+		for _, role := range roles {
+			seen[role] = true
+		}
+	}
+	for _, login := range access.Logins {
+		for _, role := range login.ReadWriteRoles {
+			seen[role] = true
+		}
+	}
 	for _, login := range access.Logins {
 		if strings.TrimSpace(login.Role) != login.Role || login.Role == "" || len(login.Role) > 63 || seen[login.Role] {
 			return errors.New("password access logins must be distinct roles")
