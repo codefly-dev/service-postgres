@@ -47,6 +47,42 @@ async def bodies(tx) -> str:
 INSERT = "INSERT INTO item (tenant, scope, principal, shared, body) VALUES ('t1', $1, $2, false, $3)"
 
 
+@pytest.mark.parametrize("capability", [False, True])
+async def test_opaque_partitions_remain_distinct_under_rls(sandbox, capability):
+    partitions = ("tenant", "tenant ", " tenant", " ")
+    current = Binding(partition=partitions[0], principal="service:model", reach=("s1",),
+                      mode=Mode.PRIVILEGED, access=Access.READ_WRITE)
+    store, close = await open_store(sandbox.read_only, sandbox.read_write, lambda: current,
+                                    sandbox.roles, max_size=1, reject_nested=True)
+    try:
+        await store.verify_roles()
+        for partition in partitions:
+            current = Binding(partition=partition, principal="service:model", reach=("s1",),
+                              mode=Mode.PRIVILEGED, access=Access.READ_WRITE)
+            with store.capability(current).bound() if capability else contextlib.nullcontext():
+                async def insert(tx):
+                    assert await tx.fetchval("SELECT current_setting('codefly.current_tenant_id')") == partition
+                    await tx.execute(
+                        "INSERT INTO item (tenant, scope, principal, body) VALUES ($1, 's1', 'service:model', $1)",
+                        partition,
+                    )
+                await store.write(insert)
+        for partition in partitions:
+            current = Binding(partition=partition, principal="service:model", reach=("s1",),
+                              mode=Mode.PRIVILEGED, access=Access.READ_WRITE)
+            with store.capability(current).bound() if capability else contextlib.nullcontext():
+                async def read(tx):
+                    assert await tx.fetchval("SELECT current_setting('codefly.current_tenant_id')") == partition
+                    # No tenant predicate: the database policy alone must keep
+                    # the other whitespace variants out, on either login.
+                    rows = await tx.fetch("SELECT tenant, body FROM item")
+                    assert [tuple(row) for row in rows] == [(partition, partition)]
+                await store.read(read)
+                await store.write(read)
+    finally:
+        await close()
+
+
 async def test_each_mode_reads_and_writes_what_its_binding_says(sandbox):
     strict, close_strict = await opened(sandbox, binding())
     privileged, close_privileged = await opened(sandbox, binding("agent:s1", Mode.PRIVILEGED))

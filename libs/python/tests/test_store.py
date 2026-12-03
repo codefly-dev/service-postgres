@@ -130,10 +130,24 @@ async def test_a_transaction_binds_settings_and_role_in_one_statement():
     assert reader.acquired == 0
 
 
+@pytest.mark.parametrize("partition", ["tenant", "tenant ", " tenant", "\t tenant\n", " ", "\u00a0tenant\u00a0"])
+@pytest.mark.parametrize("capability", [False, True])
+async def test_partition_identity_is_preserved_in_reads_and_writes(partition, capability):
+    bound = strict(partition=partition)
+    store, reader, writer = store_for(bound)
+    with store.capability(bound).bound() if capability else contextlib.nullcontext():
+        await store.read(nothing)
+        await store.write(nothing)
+    # Check what is sent, not merely what is stored in the capability: both
+    # paths normalize again when preparing a transaction.
+    assert reader.sent[1][1][1] == partition
+    assert writer.sent[1][1][1] == partition
+
+
 @pytest.mark.parametrize(
     "changes, refusal, base",
     [
-        (dict(partition=" "), NoPartitionError, UnauthenticatedError),
+        (dict(partition=""), NoPartitionError, UnauthenticatedError),
         (dict(principal=""), NoPrincipalError, UnauthenticatedError),
         (dict(principal="dana"), NoPrincipalError, UnauthenticatedError),
         (dict(principal=":dana"), NoPrincipalError, UnauthenticatedError),

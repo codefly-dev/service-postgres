@@ -97,6 +97,15 @@ granted, never an exemption from row security. Package `rowscope` forces row
 security on every table it protects. Go asks that once per new connection; Python asks it in every
 transaction, which costs one round trip.
 
+## Partition identity
+
+Python 0.1.3 preserves the partition exactly, including surrounding whitespace;
+only the empty string is refused. `tenant` and `tenant ` are different partitions.
+Earlier Python releases trimmed partitions: callers upgrading from those releases
+must supply the intended identity explicitly, never rely on the library to
+normalize it. Go parity is tracked separately in
+[#254](https://github.com/codefly-dev/service-postgres/issues/254).
+
 ## Rules that are the same in both
 
 - **`access` is required.** A Binding that names neither `READ` nor
@@ -138,7 +147,7 @@ The package has its own version, tagged `libs/python/vX.Y.Z`. Until it is
 published under a name on a package index, a consumer pins that tag:
 
 ```
-codefly-postgres @ git+https://github.com/codefly-dev/service-postgres@libs/python/v0.1.1#subdirectory=libs/python
+codefly-postgres @ git+https://github.com/codefly-dev/service-postgres@libs/python/v0.1.3#subdirectory=libs/python
 ```
 
 A deployment whose connections need more than a URL passes `pool_options` to
