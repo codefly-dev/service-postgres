@@ -26,9 +26,10 @@ func TestRowScopeExplicitRequestScopes(t *testing.T) {
 		`GRANT `+readRole+` TO `+s.Role("ro")+` WITH INHERIT FALSE, SET TRUE`,
 		`GRANT `+writeRole+` TO `+s.Role("rw")+` WITH INHERIT FALSE, SET TRUE`)
 	for table, predicate := range map[string]string{
-		"tenant_data":   `tenant = NULLIF(current_setting('codefly.current_tenant_id', true), '')`,
-		"user_data":     `person = NULLIF(current_setting('codefly.current_user_id', true), '')`,
-		"combined_data": `tenant = NULLIF(current_setting('codefly.current_tenant_id', true), '') AND person = NULLIF(current_setting('codefly.current_user_id', true), '')`,
+		"tenant_data":      `tenant = NULLIF(current_setting('codefly.current_tenant_id', true), '')`,
+		"legacy_user_data": `person = NULLIF(current_setting('app.current_user_id', true), '')`,
+		"user_data":        `person = NULLIF(current_setting('codefly.current_user_id', true), '')`,
+		"combined_data":    `tenant = NULLIF(current_setting('codefly.current_tenant_id', true), '') AND person = NULLIF(current_setting('codefly.current_user_id', true), '')`,
 	} {
 		s.Exec(t, s.Owner,
 			`CREATE TABLE `+table+` (tenant text, person text, body text)`,
@@ -55,7 +56,7 @@ func TestRowScopeExplicitRequestScopes(t *testing.T) {
 	}
 	open := func() *postgres.Store {
 		t.Helper()
-		store, closeStore, err := postgres.OpenStore(ctx, oneConnection(s.ReadOnly), oneConnection(s.ReadWrite), postgres.FixedBinder(binding(postgres.RequestScope{UserID: "u1"})), roles, postgres.WithoutNestedTransactions())
+		store, closeStore, err := postgres.OpenStore(ctx, oneConnection(s.ReadOnly), oneConnection(s.ReadWrite), postgres.FixedBinder(binding(postgres.RequestScope{UserID: "u1"})), roles, postgres.WithoutNestedTransactions(), postgres.WithTenantSettingAliases("app.current_org_id"), postgres.WithUserSettingAliases("app.current_user_id"))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -75,20 +76,24 @@ func TestRowScopeExplicitRequestScopes(t *testing.T) {
 		return capability.Context(parent)
 	}
 	check := func(ctx context.Context, tx postgres.ReadTx, scope postgres.RequestScope, want [3]int) error {
-		var tenant, user, principal string
-		if err := tx.QueryRow(ctx, `SELECT current_setting('codefly.current_tenant_id'), current_setting('codefly.current_user_id'), current_setting('codefly.current_principal')`).Scan(&tenant, &user, &principal); err != nil {
+		var tenant, user, principal, legacyTenant, legacyUser string
+		if err := tx.QueryRow(ctx, `SELECT current_setting('codefly.current_tenant_id'), current_setting('codefly.current_user_id'), current_setting('codefly.current_principal'), current_setting('app.current_org_id'), current_setting('app.current_user_id')`).Scan(&tenant, &user, &principal, &legacyTenant, &legacyUser); err != nil {
 			return err
 		}
-		if tenant != scope.TenantID || user != scope.UserID || principal != "service:accounts" {
+		if tenant != scope.TenantID || user != scope.UserID || principal != "service:accounts" || legacyTenant != tenant || legacyUser != user {
 			return fmt.Errorf("scope = tenant %q user %q principal %q, want %+v", tenant, user, principal, scope)
 		}
-		for i, table := range []string{"tenant_data", "user_data", "combined_data"} {
+		for i, table := range []string{"tenant_data", "user_data", "combined_data", "legacy_user_data"} {
 			var count int
 			if err := tx.QueryRow(ctx, `SELECT count(*) FROM `+table).Scan(&count); err != nil {
 				return err
 			}
-			if count != want[i] {
-				return fmt.Errorf("%s count = %d, want %d", table, count, want[i])
+			index := i
+			if i == 3 {
+				index = 1
+			}
+			if count != want[index] {
+				return fmt.Errorf("%s count = %d, want %d", table, count, want[index])
 			}
 		}
 		return nil
@@ -120,13 +125,14 @@ func TestRowScopeExplicitRequestScopes(t *testing.T) {
 	// A user-only write is allowed only on that user's personal data. It cannot
 	// borrow the tenant the record happens to name, or another user's identity.
 	if err := store.Write(ctx, func(ctx context.Context, tx postgres.WriteTx) error {
-		_, err := tx.Exec(ctx, `INSERT INTO user_data VALUES ('t2','u1','committed')`)
+		_, err := tx.Exec(ctx, `INSERT INTO user_data VALUES ('t2','u1','committed'); INSERT INTO legacy_user_data VALUES ('t2','u1','committed')`)
 		return err
 	}); err != nil {
 		t.Fatal(err)
 	}
 	for _, statement := range []string{
 		`INSERT INTO user_data VALUES ('t1','u2','forbidden')`,
+		`INSERT INTO legacy_user_data VALUES ('t1','u2','forbidden')`,
 		`INSERT INTO tenant_data VALUES ('t1','u1','forbidden')`,
 		`INSERT INTO combined_data VALUES ('t1','u1','forbidden')`,
 	} {
@@ -154,14 +160,14 @@ func TestRowScopeExplicitRequestScopes(t *testing.T) {
 	// Deliberately contaminate the single pooled backend. Each next operation
 	// must mask both session defaults, including the dimension it does not carry.
 	if err := store.Write(ctx, func(ctx context.Context, tx postgres.WriteTx) error {
-		_, err := tx.Exec(ctx, `SELECT set_config('codefly.current_tenant_id','t2',false), set_config('codefly.current_user_id','u2',false)`)
+		_, err := tx.Exec(ctx, `SELECT set_config('codefly.current_tenant_id','t2',false), set_config('codefly.current_user_id','u2',false), set_config('app.current_org_id','t2',false), set_config('app.current_user_id','u2',false)`)
 		return err
 	}); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.Read(ctx, func(ctx context.Context, tx postgres.ReadTx) error {
-		var tenant, user string
-		return tx.QueryRow(ctx, `SELECT set_config('codefly.current_tenant_id','t2',false), set_config('codefly.current_user_id','u2',false)`).Scan(&tenant, &user)
+		var tenant, user, oldTenant, oldUser string
+		return tx.QueryRow(ctx, `SELECT set_config('codefly.current_tenant_id','t2',false), set_config('codefly.current_user_id','u2',false), set_config('app.current_org_id','t2',false), set_config('app.current_user_id','u2',false)`).Scan(&tenant, &user, &oldTenant, &oldUser)
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -251,4 +257,43 @@ func TestRowScopeExplicitRequestScopes(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	// Maintenance clears canonical and legacy scope on every operation too,
+	// even when its backend arrived with both dimensions poisoned.
+	maintenance, closeMaintenance, err := postgres.OpenMaintenance(ctx, oneConnection(s.ReadWrite), writeRole,
+		postgres.WithTenantSettingAliases("app.current_org_id"), postgres.WithUserSettingAliases("app.current_user_id"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(closeMaintenance)
+	writer, err := maintenance.Writer(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.InTransaction(ctx, func(ctx context.Context, tx postgres.WriteTx) error {
+		_, err := tx.Exec(ctx, `SELECT set_config('codefly.current_tenant_id','t2',false), set_config('codefly.current_user_id','u2',false), set_config('app.current_org_id','t2',false), set_config('app.current_user_id','u2',false)`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	assertEmpty := func(ctx context.Context, tx postgres.ReadTx) error {
+		var tenant, user, oldTenant, oldUser string
+		if err := tx.QueryRow(ctx, `SELECT current_setting('codefly.current_tenant_id'), current_setting('codefly.current_user_id'), current_setting('app.current_org_id'), current_setting('app.current_user_id')`).Scan(&tenant, &user, &oldTenant, &oldUser); err != nil {
+			return err
+		}
+		if tenant != "" || user != "" || oldTenant != "" || oldUser != "" {
+			return fmt.Errorf("maintenance retained request scope: %q/%q/%q/%q", tenant, user, oldTenant, oldUser)
+		}
+		return nil
+	}
+	reader, err := maintenance.Reader(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reader.InTransaction(ctx, assertEmpty); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.InTransaction(ctx, func(ctx context.Context, tx postgres.WriteTx) error { return assertEmpty(ctx, tx) }); err != nil {
+		t.Fatal(err)
+	}
+
 }

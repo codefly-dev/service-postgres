@@ -153,6 +153,7 @@ type config struct {
 	maxConnections       int32
 	tenantSetting        string
 	tenantSettingAliases []string
+	userSettingAliases   []string
 	userSetting          string
 	reachSetting         string
 	principalSetting     string
@@ -346,6 +347,7 @@ func (f *Factory) principal(ctx context.Context) (Principal, transactionScope, e
 	return principal, transactionScope{
 		tenantSetting:        f.config.tenantSetting,
 		tenantSettingAliases: f.config.tenantSettingAliases,
+		userSettingAliases:   f.config.userSettingAliases,
 		tenantID:             tenantID,
 		userSetting:          f.config.userSetting,
 		userID:               userID,
@@ -392,6 +394,7 @@ type transactionScope struct {
 	maintenanceRole      string
 	tenantSetting        string
 	tenantSettingAliases []string
+	userSettingAliases   []string
 	tenantID             string
 	userSetting          string
 	userID               string
@@ -709,7 +712,7 @@ func installScope(ctx context.Context, tx transaction, scope transactionScope) e
 		}
 		return nil
 	}
-	statement, args := scope.withTenantAliases(
+	statement, args := scope.withScopeAliases(
 		`SELECT set_config($1, $2, true), set_config($3, $4, true)`,
 		[]any{scope.tenantSetting, scope.tenantID, scope.userSetting, scope.userID},
 	)
@@ -753,7 +756,7 @@ func configured(options ...Option) (config, error) {
 			return config{}, err
 		}
 	}
-	if err := configuration.validateTenantAliases(); err != nil {
+	if err := configuration.validateScopeAliases(); err != nil {
 		return config{}, err
 	}
 	return configuration, nil

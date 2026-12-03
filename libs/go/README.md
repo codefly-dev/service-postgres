@@ -172,6 +172,12 @@ change admitted authority. The `Principal` still carries the real `kind:id`
 identity; its bare ID does not become personal-row authority in this explicit
 form. `Reach`, `Mode`, `Access` and their role checks stay required.
 
+During a setting-name transition, pair `WithTenantSettingAliases("app.old_tenant")`
+with `WithUserSettingAliases("app.old_user")`. Each alias mirrors its canonical
+value, including empty absent dimensions, before the callback. Maintenance clears
+both lists; Factory mirrors its authenticated tenant and user. Alias names cannot
+collide with each other across dimensions or with any other scope setting.
+
 An explicit scope with neither dimension is `ErrNoRequestScope`; specifying
 `Partition` beside it is `ErrConflictingScope`. A nil `RequestScope` preserves
 the original contract: a nonempty partition is required and the principal's

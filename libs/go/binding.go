@@ -746,6 +746,7 @@ func (s *Store) transactionScope(binding Binding, role string, writeReach []stri
 	return transactionScope{
 		tenantSetting:        s.config.tenantSetting,
 		tenantSettingAliases: s.config.tenantSettingAliases,
+		userSettingAliases:   s.config.userSettingAliases,
 		tenantID:             tenant,
 		// The setting existing policies read keeps its existing, bare value
 		// until the last of them reads the principal reference instead.
@@ -799,7 +800,7 @@ func isPrincipalKind(kind string) bool {
 // ordinary setting, so this is SET LOCAL ROLE with the name as a parameter.
 func installBinding(ctx context.Context, tx transaction, scope transactionScope) error {
 	bound := scope.bound
-	statement, args := scope.withTenantAliases(
+	statement, args := scope.withScopeAliases(
 		`SELECT set_config($1, $2, true), set_config($3, $4, true), set_config($5, $6, true), set_config($7, $8, true), set_config($9, $10, true), set_config('role', $11, true), set_config($12, $13, true)`,
 		[]any{
 			scope.tenantSetting, scope.tenantID, scope.userSetting, scope.userID,
