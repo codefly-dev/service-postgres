@@ -151,6 +151,7 @@ type WriteTx interface {
 
 type config struct {
 	tenantSetting        string
+	tenantSettingAliases []string
 	userSetting          string
 	reachSetting         string
 	principalSetting     string
@@ -342,10 +343,11 @@ func (f *Factory) principal(ctx context.Context) (Principal, transactionScope, e
 		return nil, transactionScope{}, ErrUnauthenticated
 	}
 	return principal, transactionScope{
-		tenantSetting: f.config.tenantSetting,
-		tenantID:      tenantID,
-		userSetting:   f.config.userSetting,
-		userID:        userID,
+		tenantSetting:        f.config.tenantSetting,
+		tenantSettingAliases: f.config.tenantSettingAliases,
+		tenantID:             tenantID,
+		userSetting:          f.config.userSetting,
+		userID:               userID,
 	}, nil
 }
 
@@ -383,10 +385,11 @@ func (w *Writer) InTransaction(ctx context.Context, fn func(context.Context, Wri
 }
 
 type transactionScope struct {
-	tenantSetting string
-	tenantID      string
-	userSetting   string
-	userID        string
+	tenantSetting        string
+	tenantSettingAliases []string
+	tenantID             string
+	userSetting          string
+	userID               string
 	// bound is set by a Store alone: the rest of a Binding and the role of its
 	// mode and access.
 	bound *boundScope
@@ -682,10 +685,11 @@ func installScope(ctx context.Context, tx transaction, scope transactionScope) e
 		}
 		return nil
 	}
-	if _, err := tx.Exec(ctx,
+	statement, args := scope.withTenantAliases(
 		`SELECT set_config($1, $2, true), set_config($3, $4, true)`,
-		scope.tenantSetting, scope.tenantID, scope.userSetting, scope.userID,
-	); err != nil {
+		[]any{scope.tenantSetting, scope.tenantID, scope.userSetting, scope.userID},
+	)
+	if _, err := tx.Exec(ctx, statement, args...); err != nil {
 		return fmt.Errorf("install Postgres transaction scope: %w", err)
 	}
 	return nil
@@ -724,6 +728,9 @@ func configured(options ...Option) (config, error) {
 		if err := option(&configuration); err != nil {
 			return config{}, err
 		}
+	}
+	if err := configuration.validateTenantAliases(); err != nil {
+		return config{}, err
 	}
 	return configuration, nil
 }
