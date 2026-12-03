@@ -123,7 +123,7 @@ func TestStoreRefusesAnIncompleteBindingBeforeDatabaseAccess(t *testing.T) {
 // The typed errors must stay distinguishable from each other: a caller maps
 // "nobody" and "nowhere" to different answers.
 func TestBindingErrorsAreDistinct(t *testing.T) {
-	all := []error{ErrNoBinding, ErrNoPartition, ErrNoPrincipal, ErrUnknownMode, ErrNoReach, ErrInvalidReach, ErrModeNotGranted, ErrReadOnly,
+	all := []error{ErrNoBinding, ErrNoPartition, ErrNoPrincipal, ErrNoRequestScope, ErrConflictingScope, ErrUnknownMode, ErrNoReach, ErrInvalidReach, ErrModeNotGranted, ErrReadOnly,
 		ErrUnknownAccess, ErrWriteExceedsRead, ErrSplitBinding}
 	for i, one := range all {
 		for j, other := range all {
