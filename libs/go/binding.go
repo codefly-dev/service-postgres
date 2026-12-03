@@ -570,10 +570,11 @@ func (s *Store) bind(ctx context.Context) (Binding, error) {
 // exception is opted into: implicitReadWrite reads a Binding that names no
 // access as ReadWrite.
 func normalizeBinding(binding Binding, implicitReadWrite bool) (Binding, error) {
-	binding.Partition = strings.TrimSpace(binding.Partition)
 	binding.Principal = strings.TrimSpace(binding.Principal)
 	binding.Actor = strings.TrimSpace(binding.Actor)
-	if binding.Partition == "" {
+	// Partition is an opaque identity. Check for absence without changing
+	// the value installed in RLS settings or collapsing neighboring tenants.
+	if strings.TrimSpace(binding.Partition) == "" {
 		if binding.Principal == "" && binding.Mode == 0 && len(binding.Reach) == 0 {
 			return Binding{}, ErrNoBinding
 		}

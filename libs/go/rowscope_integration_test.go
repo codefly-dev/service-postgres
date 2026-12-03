@@ -9,6 +9,7 @@ package postgres_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -622,5 +623,84 @@ func TestRowScopeTwoRoleStoreKeepsWorkingAndCanAdoptTheFour(t *testing.T) {
 	// The Store that still names the roles that are gone is refused, not served.
 	if err := store.Read(ctx, func(context.Context, postgres.ReadTx) error { return nil }); !errors.Is(err, postgres.ErrModeNotGranted) {
 		t.Fatalf("the dropped two-role form: %v, want ErrModeNotGranted", err)
+	}
+}
+
+// Distinct opaque tenant IDs must remain distinct even when they differ only
+// by surrounding whitespace. Reads deliberately omit a tenant predicate.
+func TestRowScopeOpaquePartitionsRemainDistinct(t *testing.T) {
+	sandbox := rowscopefixture.Open(t)
+	sandbox.Migrate(t, "item")
+	for _, recorded := range []bool{false, true} {
+		t.Run(fmt.Sprintf("capability=%t", recorded), func(t *testing.T) {
+			for _, tenant := range []string{"tenant", "tenant ", " tenant", "\t租户\n"} {
+				binding := postgres.Binding{Partition: tenant, Principal: "human:a", Reach: []string{"s1"}, Mode: postgres.Strict, Access: postgres.ReadWrite}
+				store := openRowScopeStore(t, sandbox, binding, sandbox.Roles())
+				ctx := spikeContext(t)
+				if recorded {
+					capability, err := store.Capability(binding)
+					if err != nil {
+						t.Fatal(err)
+					}
+					ctx = capability.Context(ctx)
+				}
+				if err := store.Write(ctx, func(ctx context.Context, tx postgres.WriteTx) error {
+					var setting string
+					if err := tx.QueryRow(ctx, `SELECT current_setting('codefly.current_tenant_id')`).Scan(&setting); err != nil {
+						return err
+					}
+					if setting != tenant {
+						return fmt.Errorf("write tenant = %q, want %q", setting, tenant)
+					}
+					_, err := tx.Exec(ctx, `INSERT INTO item (tenant, scope, principal, shared, body) VALUES ($1, 's1', 'human:a', false, $1)`, tenant)
+					return err
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, tenant := range []string{"tenant", "tenant ", " tenant", "\t租户\n"} {
+				binding := postgres.Binding{Partition: tenant, Principal: "human:a", Reach: []string{"s1"}, Mode: postgres.Strict, Access: postgres.Read}
+				store := openRowScopeStore(t, sandbox, binding, sandbox.Roles())
+				ctx := spikeContext(t)
+				if recorded {
+					capability, err := store.Capability(binding)
+					if err != nil {
+						t.Fatal(err)
+					}
+					ctx = capability.Context(ctx)
+				}
+				if err := store.Read(ctx, func(ctx context.Context, tx postgres.ReadTx) error {
+					var setting string
+					if err := tx.QueryRow(ctx, `SELECT current_setting('codefly.current_tenant_id')`).Scan(&setting); err != nil {
+						return err
+					}
+					if setting != tenant {
+						return fmt.Errorf("read tenant = %q, want %q", setting, tenant)
+					}
+					rows, err := tx.Query(ctx, `SELECT tenant, body FROM item`)
+					if err != nil {
+						return err
+					}
+					defer rows.Close()
+					count := 0
+					for rows.Next() {
+						var partition, body string
+						if err := rows.Scan(&partition, &body); err != nil {
+							return err
+						}
+						if partition != tenant || body != tenant {
+							return fmt.Errorf("tenant %q read neighbor %q/%q", tenant, partition, body)
+						}
+						count++
+					}
+					if count == 0 {
+						return fmt.Errorf("tenant %q read no rows", tenant)
+					}
+					return rows.Err()
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
 	}
 }

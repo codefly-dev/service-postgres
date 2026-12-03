@@ -59,6 +59,11 @@ err = store.Read(ctx, func(ctx context.Context, tx postgres.ReadTx) error { … 
 err = store.Write(ctx, func(ctx context.Context, tx postgres.WriteTx) error { … })
 ```
 
+A partition is opaque: its bytes, including surrounding whitespace, reach the
+tenant setting unchanged. Empty or entirely whitespace partitions are refused.
+Callers that previously relied on implicit trimming must canonicalize their
+identifiers at their authentication boundary before creating a Binding.
+
 The library does not know what a partition, a scope or a principal is to the
 application, and it chooses neither the mode nor the access: a `Binder` hands
 it the Binding already decided, from whatever the application verified the
