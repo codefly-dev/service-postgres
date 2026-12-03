@@ -8,27 +8,29 @@
 schema: codefly/usage/v1
 summary: >-
   Reach Postgres only through the service library (libs/go for Go,
-  libs/python for Python). It owns the non-privileged roles, the split between
-  the read-only and the read-write connection, the tenant and user identity
-  row-level security reads, and where each transaction begins and ends. A
-  connection you open yourself has none of that.
+  libs/python for Python). Store owns the separate read and write connections,
+  role selection, tenant binding and transaction lifecycle. Maintenance owns
+  cross-tenant background transactions. OpenPool (Python: open_pool) opens
+  connections for SDK-owned transactions or session leases without adding
+  tenant, role or transaction confinement.
 rules:
   - id: PG-OPEN-001
     title: Open the database through the library, never a driver
     severity: warn
     since: 0.0.153
     rationale: >-
-      A pool or connection opened with a driver carries no tenant or user
-      identity, so row-level security either refuses every row or, on a role
-      that bypasses it, returns every tenant's. It also ignores the split
-      between the read-only and the read-write login, and skips the role and
-      session checks the library runs on every new connection.
+      Opening a driver pool in a consumer duplicates connection lifecycle and
+      credential configuration. Tenant work additionally needs Store's split
+      logins, role selection and transaction-local identity; opening a pool
+      alone, through a driver or the library, does not supply those guarantees.
     do: >-
       In Go, call postgres.OpenStore (or postgres.Open) with the read-only
       and the read-write connection and keep the Store (or Factory) it
       returns. In Python, call codefly_postgres.open_store the same way; a
       short-lived password, a cloud connector or TLS settings go in its
-      pool_options. Run each unit of work through the Store's read or write.
+      pool_options. Run each unit of tenant work through the Store's read or
+      write. For an SDK that owns its transactions or a session lease, use
+      postgres.OpenPool in Go or codefly_postgres.open_pool in Python.
     dont: >-
       Call pgxpool.New, pgx.Connect or sql.Open in Go, or asyncpg.create_pool,
       asyncpg.connect or psycopg.connect in Python; import another Postgres
@@ -71,13 +73,15 @@ rules:
       role behind the pool, and the restricted-session and connection-policy
       options do not reach a pool the caller built, so its owner is the only
       thing standing between it and a privileged login. OpenPool is not one of
-      them: it opens one authenticated pool through the library's transport and
-      credential, for a service that owns its own tenancy or for work that is
-      not a transaction on a table.
+      them: it opens one pool for SDK-owned transactions or session leases,
+      without claiming that the pool has Store's confinement. Python open_pool
+      likewise passes the configured credential and transport to asyncpg.
     do: >-
-      Use postgres.OpenStore (or postgres.Open) for request work and
+      Use postgres.OpenStore (or postgres.Open) for tenant-scoped request work and
       postgres.OpenMaintenance for background work. They own their pools and
-      qualify every connection. Use postgres.OpenPool for a pool that is neither.
+      qualify every connection. Use postgres.OpenPool (Python: open_pool) for
+      SDK-owned transactions or session leases, including unscoped admission
+      replay before a request is admitted. It binds no tenant and assumes no role.
     dont: >-
       Call NewFactory, NewStore or NewMaintenance from application code.
     docs: libs/go/README.md
