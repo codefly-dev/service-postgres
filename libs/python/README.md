@@ -99,7 +99,7 @@ transaction, which costs one round trip.
 
 ## Rules that are the same in both
 
-- **Partition is an opaque identity.** Python 0.1.2 preserves it exactly,
+- **Partition is an opaque identity.** Python 0.1.3 preserves it exactly,
   including surrounding whitespace; only the empty string is refused.
   `tenant` and `tenant ` are different partitions. Earlier Python releases
   trimmed partitions: callers upgrading from those releases must supply the
@@ -143,7 +143,7 @@ The package has its own version, tagged `libs/python/vX.Y.Z`. Until it is
 published under a name on a package index, a consumer pins that tag:
 
 ```
-codefly-postgres @ git+https://github.com/codefly-dev/service-postgres@libs/python/v0.1.2#subdirectory=libs/python
+codefly-postgres @ git+https://github.com/codefly-dev/service-postgres@libs/python/v0.1.3#subdirectory=libs/python
 ```
 
 A deployment whose connections need more than a URL passes `pool_options` to
