@@ -51,11 +51,23 @@ func (c config) validateScopeAliases() error {
 		}
 		used[key] = true
 	}
+	for _, name := range c.extraSettings {
+		if err := validateSettingName(name); err != nil {
+			return fmt.Errorf("extra setting: %w", err)
+		}
+		key := strings.ToLower(name)
+		if used[key] {
+			return fmt.Errorf("extra setting %q is used twice or is a built-in setting", name)
+		}
+		used[key] = true
+	}
 	return nil
 }
 
-// Keep aliases in the same statement as the canonical scope and bind both names
-// and values as parameters. No alias can supply an independently chosen identity.
+// Keep aliases and the declared extra settings in the same statement as the
+// canonical scope and bind both names and values as parameters. No alias can
+// supply an independently chosen identity, and an extra setting the scope
+// carries no value for is installed empty, never left to the connection.
 func (s transactionScope) withScopeAliases(statement string, args []any) (string, []any) {
 	for _, name := range s.tenantSettingAliases {
 		n := len(args)
@@ -66,6 +78,11 @@ func (s transactionScope) withScopeAliases(statement string, args []any) (string
 		n := len(args)
 		statement += fmt.Sprintf(", set_config($%d, $%d, true)", n+1, n+2)
 		args = append(args, name, s.userID)
+	}
+	for _, name := range s.extraSettings {
+		n := len(args)
+		statement += fmt.Sprintf(", set_config($%d, $%d, true)", n+1, n+2)
+		args = append(args, name, s.extraValues[name])
 	}
 	return statement, args
 }

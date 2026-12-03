@@ -40,6 +40,11 @@ class InvalidReachError(UnauthorizedError):
     """A scope in the reach is empty, padded or contains a comma."""
 
 
+class UndeclaredSettingError(UnauthorizedError):
+    """The binding carries a setting the Store's ``Settings.extra`` does not
+    declare, or a value that contains a NUL byte."""
+
+
 class ModeNotGrantedError(UnauthorizedError):
     """This store has no role for the mode and the access, or the pool's login
     may not assume it. Raised by the database's refusal as well."""

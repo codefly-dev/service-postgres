@@ -110,6 +110,26 @@ must supply the intended identity explicitly, never rely on the library to
 normalize it. Go parity is tracked separately in
 [#254](https://github.com/codefly-dev/service-postgres/issues/254).
 
+## Extra settings a policy reads
+
+The counterpart of Go's `WithExtraSettings`: declare the names on the Store's
+`Settings`, carry the values on the Binding.
+
+```python
+store, close = await open_store(read_only, read_write, binder, roles,
+                                settings=Settings(extra=("app.owner_principal",)))
+Binding(..., settings={"app.owner_principal": "installation:42"})  # or "" or "*"
+```
+
+Each declared name is installed in the binding statement of every read and
+write transaction, transaction-locally; one the Binding leaves out is installed
+as the empty string. An undeclared key, or a value that is not a string without
+a NUL byte, is `UndeclaredSettingError` before a connection is acquired. The
+normalized Binding holds a read-only copy, so a capability cannot be changed
+after it is minted. Maintenance (asyncpg and psycopg) installs every declared
+name empty. The Go README's `WithExtraSettings` section has the policy and what
+the three values mean there.
+
 ## A pool for an SDK that owns its transactions
 
 `open_pool` is the connection tier, like Go's `OpenPool`. Use it for an SDK's

@@ -28,6 +28,7 @@ from .store import (
     _login,
     _open_pools,
     _Plan,
+    _extra_settings_sql,
     _run,
 )
 
@@ -107,9 +108,9 @@ class Maintenance:
             await connection.execute(
                 "SELECT set_config($1, '', true), set_config($2, '', true), set_config($3, '', true), "
                 "set_config($4, '', true), set_config($5, '', true), set_config($6, '', true), "
-                "set_config('role', $7, true)",
+                "set_config('role', $7, true)" + _extra_settings_sql(8, len(settings.extra), cleared=True),
                 settings.partition, settings.user, settings.reach, settings.principal, settings.actor,
-                settings.write_reach, self._role,
+                settings.write_reach, self._role, *settings.extra,
             )
         except asyncpg.PostgresError as err:
             if err.sqlstate in ROLE_REFUSED:

@@ -172,9 +172,9 @@ func OpenMaintenance(ctx context.Context, connection, applicationRole string, op
 }
 
 func (m *Maintenance) scope() transactionScope {
-	// Clear tenant/user settings transaction-locally, including when a connection
+	// Clear tenant/user and every declared extra setting transaction-locally, including when a connection
 	// arrived with session defaults. RLS can authorize only the explicit role.
-	return transactionScope{tenantSetting: m.config.tenantSetting, tenantSettingAliases: m.config.tenantSettingAliases, userSettingAliases: m.config.userSettingAliases, userSetting: m.config.userSetting, maintenanceRole: m.applicationRole, maintenanceRoles: m.config.maintenanceRoles}
+	return transactionScope{tenantSetting: m.config.tenantSetting, tenantSettingAliases: m.config.tenantSettingAliases, userSettingAliases: m.config.userSettingAliases, userSetting: m.config.userSetting, maintenanceRole: m.applicationRole, maintenanceRoles: m.config.maintenanceRoles, extraSettings: m.config.extraSettings}
 }
 
 func (m *Maintenance) Reader(ctx context.Context) (*Reader, error) {
