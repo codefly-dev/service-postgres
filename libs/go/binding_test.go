@@ -3,6 +3,7 @@ package postgres
 import (
 	"context"
 	"errors"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -234,7 +235,7 @@ func TestBindingIsNormalizedAndNotSharedWithItsCaller(t *testing.T) {
 		t.Fatal(err)
 	}
 	arguments := backend.tx.executions[0].arguments
-	if arguments[1] != "p1" || arguments[5] != "s2,s1" || arguments[9] != "" {
+	if arguments[1] != " p1 " || arguments[5] != "s2,s1" || arguments[9] != "" {
 		t.Fatalf("binding not normalized: %#v", arguments)
 	}
 }
@@ -412,5 +413,37 @@ func TestCapabilityCarriesItsAccess(t *testing.T) {
 	readers := newTestStore(t, backend, backend, nobody, Roles{PrivilegedRead: "r"})
 	if _, err := readers.Capability(strictBinding()); !errors.Is(err, ErrModeNotGranted) {
 		t.Fatalf("capability for a mode with no role: %v", err)
+	}
+}
+
+func TestStorePreservesOpaquePartitions(t *testing.T) {
+	for _, partition := range []string{"p1", " p1", "p1 ", "\tp1\n", "\u2003租户\u2003"} {
+		for _, recorded := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%q/capability=%t", partition, recorded), func(t *testing.T) {
+				reader, writer := &fakeBeginner{tx: &fakeTransaction{}}, &fakeBeginner{tx: &fakeTransaction{}}
+				binding := strictBinding()
+				binding.Partition = partition
+				store := newTestStore(t, reader, writer, FixedBinder(binding), accessRoles)
+				ctx := context.Background()
+				if recorded {
+					capability, err := store.Capability(binding)
+					if err != nil {
+						t.Fatal(err)
+					}
+					ctx = capability.Context(ctx)
+				}
+				if err := store.Read(ctx, func(context.Context, ReadTx) error { return nil }); err != nil {
+					t.Fatal(err)
+				}
+				if err := store.Write(ctx, func(context.Context, WriteTx) error { return nil }); err != nil {
+					t.Fatal(err)
+				}
+				for _, backend := range []*fakeBeginner{reader, writer} {
+					if got := backend.tx.executions[0].arguments[1]; got != partition {
+						t.Errorf("tenant setting = %q, want exact partition %q", got, partition)
+					}
+				}
+			})
+		}
 	}
 }
