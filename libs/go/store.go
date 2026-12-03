@@ -157,6 +157,7 @@ type config struct {
 	actorSetting         string
 	writeReachSetting    string
 	operationTimeout     time.Duration
+	rollbackTimeout      time.Duration
 	readIsolation        pgx.TxIsoLevel
 	writeIsolation       pgx.TxIsoLevel
 	rejectNested         bool
@@ -212,6 +213,20 @@ func WithOperationTimeout(timeout time.Duration) Option {
 			return errors.New("Postgres operation timeout must be positive")
 		}
 		configuration.operationTimeout = timeout
+		return nil
+	}
+}
+
+// WithRollbackTimeout bounds transaction cleanup independently of the operation
+// deadline. Cleanup is detached from caller cancellation so a failed or panicking
+// callback can return its connection cleanly. The default is five seconds.
+// The option applies to Store, Factory, Maintenance and Store.VerifyRoles.
+func WithRollbackTimeout(timeout time.Duration) Option {
+	return func(configuration *config) error {
+		if timeout <= 0 {
+			return errors.New("Postgres rollback timeout must be positive")
+		}
+		configuration.rollbackTimeout = timeout
 		return nil
 	}
 }
@@ -509,6 +524,7 @@ type transactionPlan struct {
 	beginner         transactionBeginner
 	scope            transactionScope
 	operationTimeout time.Duration
+	rollbackTimeout  time.Duration
 	isolation        pgx.TxIsoLevel
 	// owner is the Factory, Store or Maintenance the capability came from: a
 	// transaction is nested when its owner already has one open on the context.
@@ -520,7 +536,7 @@ type transactionPlan struct {
 
 func (c config) plan(owner any, boundary string, beginner transactionBeginner, scope transactionScope, isolation pgx.TxIsoLevel) transactionPlan {
 	return transactionPlan{
-		beginner: beginner, scope: scope, operationTimeout: c.operationTimeout, isolation: isolation,
+		beginner: beginner, scope: scope, operationTimeout: c.operationTimeout, rollbackTimeout: c.rollbackTimeout, isolation: isolation,
 		owner: owner, boundary: boundary, rejectNested: c.rejectNested, tracer: c.tracer,
 	}
 }
@@ -569,9 +585,9 @@ func nestedIn(ctx context.Context, owner any) bool {
 	return false
 }
 
-// rollbackTimeout bounds the rollback of a transaction whose own context has
+// defaultRollbackTimeout bounds the rollback of a transaction whose own context has
 // already ended.
-const rollbackTimeout = 5 * time.Second
+const defaultRollbackTimeout = 5 * time.Second
 
 var errTransactionPanicked = errors.New("scoped Postgres transaction callback panicked")
 
@@ -628,7 +644,7 @@ func executeTransaction(
 	settled := false
 	defer func() {
 		if !settled { // the callback panicked
-			_ = rollbackTransaction(ctx, tx)
+			_ = rollbackTransaction(ctx, tx, plan.rollbackTimeout)
 		}
 	}()
 
@@ -645,7 +661,7 @@ func executeTransaction(
 	}
 	if err != nil {
 		settled = true
-		return errors.Join(err, rollbackTransaction(ctx, tx))
+		return errors.Join(err, rollbackTransaction(ctx, tx, plan.rollbackTimeout))
 	}
 	settled = true
 	mark = time.Now()
@@ -678,8 +694,8 @@ func installScope(ctx context.Context, tx transaction, scope transactionScope) e
 // rollbackTransaction rolls back on a context that outlives the operation's:
 // a callback that failed because its deadline passed still gets its rollback
 // sent, and the connection goes back to the pool usable.
-func rollbackTransaction(ctx context.Context, tx transaction) error {
-	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), rollbackTimeout)
+func rollbackTransaction(ctx context.Context, tx transaction, timeout time.Duration) error {
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
 	defer cancel()
 	err := tx.Rollback(cleanup)
 	// When the operation's context ended mid-statement pgx has already closed
@@ -693,6 +709,7 @@ func rollbackTransaction(ctx context.Context, tx transaction) error {
 
 func configured(options ...Option) (config, error) {
 	configuration := config{
+		rollbackTimeout:   defaultRollbackTimeout,
 		tenantSetting:     "codefly.current_tenant_id",
 		userSetting:       "codefly.current_user_id",
 		reachSetting:      "codefly.current_scopes",
