@@ -99,6 +99,11 @@ transaction, which costs one round trip.
 
 ## Rules that are the same in both
 
+- **Partition is an opaque identity.** Python 0.1.2 preserves it exactly,
+  including surrounding whitespace; only the empty string is refused.
+  `tenant` and `tenant ` are different partitions. Earlier Python releases
+  trimmed partitions: callers upgrading from those releases must supply the
+  intended identity explicitly, never rely on the library to normalize it.
 - **`access` is required.** A Binding that names neither `READ` nor
   `READ_WRITE` is `UnknownAccessError` before a connection is acquired.
 - **The callback is the transaction.** Returning commits; raising rolls back,
@@ -138,7 +143,7 @@ The package has its own version, tagged `libs/python/vX.Y.Z`. Until it is
 published under a name on a package index, a consumer pins that tag:
 
 ```
-codefly-postgres @ git+https://github.com/codefly-dev/service-postgres@libs/python/v0.1.1#subdirectory=libs/python
+codefly-postgres @ git+https://github.com/codefly-dev/service-postgres@libs/python/v0.1.2#subdirectory=libs/python
 ```
 
 A deployment whose connections need more than a URL passes `pool_options` to

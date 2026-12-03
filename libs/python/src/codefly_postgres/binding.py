@@ -38,7 +38,7 @@ class Binding:
     reaches this package, by whatever adapts the application's verified
     caller; nothing here chooses a mode, and no repository is handed one."""
 
-    partition: str  # the wall no transaction crosses (the tenant); required
+    partition: str  # opaque tenant identity, preserved exactly; nonempty
     principal: str  # whose rows, as "kind:id"; required
     reach: tuple[str, ...]  # the scopes it may read; empty is NoReachError
     mode: Mode  # required
@@ -94,7 +94,9 @@ def normalize_binding(binding: Binding) -> Binding:
     a default is the narrower reading."""
     if not isinstance(binding, Binding):
         raise NoBindingError("no binding on this call")
-    partition, principal, actor = binding.partition.strip(), binding.principal.strip(), binding.actor.strip()
+    # A partition is an opaque identity, not display text. Trimming it would
+    # bind a different tenant and could collapse two callers into one RLS scope.
+    partition, principal, actor = binding.partition, binding.principal.strip(), binding.actor.strip()
     if not partition:
         raise NoPartitionError("the binding has an empty partition")
     kind, found, identifier = principal.partition(":")
