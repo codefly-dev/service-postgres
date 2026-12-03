@@ -135,13 +135,14 @@ are `codefly.current_tenant_id` and `codefly.current_user_id` (the two
 policies keep working), `codefly.current_scopes` (the reach, comma separated),
 `codefly.current_principal`, `codefly.current_actor` (`WithBindingSettings`
 renames those three) and `codefly.current_write_scopes` (the write reach;
-`WithWriteReachSetting` renames it; empty in every read transaction).
-Everything ends with the transaction, committed or not.
+`WithWriteReachSetting` renames it; empty in every read transaction), then any
+settings declared `WithExtraSettings` (below). Everything ends with the transaction, committed or not.
 
 Refusals are typed and happen before a connection is acquired: `ErrNoBinding`,
 `ErrNoPartition`, `ErrNoPrincipal` (each also `ErrUnauthenticated`),
 `ErrUnknownMode`, `ErrUnknownAccess`, `ErrNoReach`, `ErrInvalidReach`,
-`ErrWriteExceedsRead`, `ErrSplitBinding`, `ErrReadOnly` and `ErrModeNotGranted`
+`ErrWriteExceedsRead`, `ErrSplitBinding`, `ErrUndeclaredSetting`,
+`ErrInvalidSettingValue`, `ErrReadOnly` and `ErrModeNotGranted`
 (each also `ErrUnauthorized`). `ErrModeNotGranted` is the Store having no role
 for the transaction's mode and access, and also what the database's own
 refusal to assume the role is reported as.
@@ -214,6 +215,58 @@ transaction; it does not permanently erase that default. Consumers decide when
 all schemas and rollback targets permit retiring an alias. Until then, configure
 the same aliases on every Store, Factory and Maintenance that shares the policy
 contract.
+
+### A policy that reads a setting of its own: `WithExtraSettings`
+
+A policy sometimes reads something the six settings do not carry — beside the
+tenant, the installation a row belongs to, say. Declare the setting where the
+Store is built and carry its value in the Binding; the Store installs it in the
+same statement as the tenant and the principal, transaction-local, in read and
+write transactions alike:
+
+```go
+store, closeStore, err := postgres.OpenStore(ctx, readOnly, readWrite, binder, roles,
+    postgres.WithExtraSettings("app.owner_principal"))
+
+// A request on behalf of one installation: only its rows.
+binding.Settings = map[string]string{"app.owner_principal": "installation:42"}
+// A request that owns nothing: only unowned rows.
+binding.Settings = map[string]string{"app.owner_principal": ""}
+// Background work: every owner in the tenant, and the policy refuses inserts.
+binding.Settings = map[string]string{"app.owner_principal": "*"}
+```
+
+```sql
+CREATE POLICY owner_scope ON item AS RESTRICTIVE FOR ALL
+  USING (current_setting('app.owner_principal') = '*'
+         OR owner = current_setting('app.owner_principal'))
+  WITH CHECK (current_setting('app.owner_principal') <> '*'
+              AND owner = current_setting('app.owner_principal'));
+```
+
+The three values mean nothing to the library: the policy gives them their
+meaning. What the library guarantees is that the setting holds what the Binding
+said, for that transaction only:
+
+- Every declared name is installed in every transaction. One the Binding leaves
+  out of `Settings` is installed as the empty string, so a policy fails closed
+  and never reads what an earlier transaction on the pooled connection had.
+- A key that was not declared is `ErrUndeclaredSetting`; a value containing a
+  NUL byte is `ErrInvalidSettingValue` (both `ErrUnauthorized`, both before a
+  connection is acquired). Any other value, empty included, is installed as is.
+- `Maintenance`, `AsRole` and `Factory` built with the option install every
+  declared name empty, as Maintenance clears the tenant.
+- A Capability and `FixedBinder` copy the map: changing the caller's map after
+  minting changes nothing.
+- Names are validated like the other setting names and may not repeat, or equal
+  a built-in setting or an alias, ignoring case. Repeating the option replaces
+  the list.
+
+This is the supported way to give a policy such a value. Writing it with
+`set_config` in application SQL is what usage rule PG-SCOPE-001 refuses: a
+statement would then choose its own confinement. The Python library takes the
+same declaration as `Settings(extra=("app.owner_principal",))` and the same
+values as `Binding(settings={...})`.
 
 ### Who enforces what
 

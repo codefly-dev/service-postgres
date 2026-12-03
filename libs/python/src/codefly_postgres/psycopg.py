@@ -122,8 +122,8 @@ class Maintenance:
             connection.execute(
                 "SELECT set_config(%s, '', true), set_config(%s, '', true), set_config(%s, '', true), "
                 "set_config(%s, '', true), set_config(%s, '', true), set_config(%s, '', true), "
-                "set_config('role', %s, true)",
-                (s.partition, s.user, s.reach, s.principal, s.actor, s.write_reach, self._role),
+                "set_config('role', %s, true)" + ", set_config(%s, '', true)" * len(s.extra),
+                (s.partition, s.user, s.reach, s.principal, s.actor, s.write_reach, self._role, *s.extra),
             )
         except psycopg.Error as err:
             if err.sqlstate in ROLE_REFUSED:

@@ -31,6 +31,7 @@ from codefly_postgres import (
     TransactionControlError,
     UnauthenticatedError,
     UnauthorizedError,
+    UndeclaredSettingError,
     UnknownAccessError,
     UnknownModeError,
     WriteExceedsReadError,
@@ -533,3 +534,74 @@ async def test_maintenance_assumes_its_role_and_clears_every_identity_setting():
             Maintenance(FakePool(), role)
     with pytest.raises(ValueError):
         Maintenance(None, "app_x_maintenance")
+
+
+OWNER = "app.owner_principal"
+
+
+@pytest.mark.parametrize("owner", ["installation:42", "", "*"])
+async def test_extra_settings_are_installed_in_the_binding_statement(owner):
+    store, reader, writer = store_for(strict(settings={OWNER: owner}), settings=Settings(extra=(OWNER, "app.region")))
+    await store.read(nothing)
+    await store.write(nothing)
+    for pool in (reader, writer):
+        sql, params = pool.sent[1]
+        assert sql.count(", true)") == 9 and sql.endswith("set_config($14, $15, true), set_config($16, $17, true)")
+        # A declared name the binding carries no value for is installed empty.
+        assert params[13:] == (OWNER, owner, "app.region", "")
+
+
+@pytest.mark.parametrize("extra", [
+    ("",), ("role",), ("app..owner",), ("app.owner;reset role",), (OWNER, OWNER), (OWNER, OWNER.upper()),
+    ("codefly.current_tenant_id",), ("CODEFLY.CURRENT_PRINCIPAL",), ("codefly.current_write_scopes",), OWNER, [OWNER], (1,),
+])
+def test_extra_settings_are_validated(extra):
+    with pytest.raises(ValueError):
+        Store(FakePool(), FakePool(), lambda: strict(), ROLES, settings=Settings(extra=extra))
+
+
+@pytest.mark.parametrize("settings", [{"app.other": "x"}, {"codefly.current_tenant_id": "p2"}, {OWNER.upper(): "x"}, {OWNER: "a\x00b"}, {OWNER: 1}])
+async def test_an_undeclared_or_invalid_setting_is_refused_before_database_access(settings):
+    store, reader, writer = store_for(strict(settings=settings), settings=Settings(extra=(OWNER,)))
+    with pytest.raises(UndeclaredSettingError) as refused:
+        await store.read(nothing)
+    assert isinstance(refused.value, UnauthorizedError) and reader.acquired == 0
+    with pytest.raises(UndeclaredSettingError):
+        store.capability(strict(settings=settings))
+    # A store that declared nothing refuses any setting.
+    store, reader, _ = store_for(strict(settings={OWNER: "x"}))
+    with pytest.raises(UndeclaredSettingError):
+        await store.read(nothing)
+
+
+async def test_a_capability_settings_are_immutable_after_minting():
+    store, reader, _ = store_for(None, settings=Settings(extra=(OWNER,)))
+    recorded = {OWNER: "installation:42"}
+    capability = store.capability(strict(settings=recorded))
+    recorded[OWNER] = "*"
+    with capability.bound():
+        await store.read(nothing)
+    assert reader.sent[1][1][13:] == (OWNER, "installation:42")
+    with pytest.raises(TypeError):
+        capability._binding.settings[OWNER] = "*"
+
+
+async def test_maintenance_clears_the_extra_settings():
+    pool = FakePool()
+    maintenance = Maintenance(pool, "app_x_maintenance", settings=Settings(extra=(OWNER,)))
+
+    class Qualified(FakeConnection):
+        async def fetchval(self, sql, *args, column=0):
+            self.pool.sent.append((sql, args))
+            return True
+
+    @contextlib.asynccontextmanager
+    async def acquire():
+        pool.acquired += 1
+        pool.last = Qualified(pool)
+        yield pool.last
+
+    pool.acquire = acquire
+    await maintenance.write(nothing)
+    sql, params = pool.sent[1]
+    assert sql.count("'', true)") == 7 and sql.endswith("set_config($8, '', true)") and params[-1] == OWNER

@@ -62,11 +62,23 @@ class Settings:
     principal: str = "codefly.current_principal"
     actor: str = "codefly.current_actor"
     write_reach: str = "codefly.current_write_scopes"
+    # Further transaction-local settings a Store installs from each Binding's
+    # ``settings``, in the same statement as the six above; a Maintenance
+    # installs each one empty. A policy that reads something the six do not
+    # carry reads it from one of these, never from a set_config of its own.
+    extra: tuple[str, ...] = ()
 
     def validate(self) -> None:
-        names = [self.partition, self.user, self.reach, self.principal, self.actor, self.write_reach]
+        if not isinstance(self.extra, tuple) or not all(isinstance(name, str) for name in self.extra):
+            raise ValueError("extra settings are a tuple of setting names")
+        names = [self.partition, self.user, self.reach, self.principal, self.actor, self.write_reach, *self.extra]
         if len(set(names)) != len(names):
             raise ValueError("a binding setting is used twice")
+        # Postgres setting names ignore case, so an extra one may not repeat a
+        # built-in or another extra one in any case.
+        extra = [name.lower() for name in self.extra]
+        if len(set(extra)) != len(extra) or set(extra) & {name.lower() for name in names[:6]}:
+            raise ValueError("an extra setting is used twice or is a built-in setting")
         for name in names:
             segments = name.split(".")
             if len(segments) < 2 or not all(
@@ -292,7 +304,7 @@ class Store:
         """Validate binding and return it as an opaque capability of this
         Store. One no transaction of this Store could honour is refused here,
         not where it is replayed."""
-        normalized = normalize_binding(binding)
+        normalized = normalize_binding(binding, self._settings.extra)
         try:
             self._read_plan(normalized)
         except ModeNotGrantedError:
@@ -334,7 +346,7 @@ class Store:
     async def _bind(self) -> Binding:
         capability = _capability.get()
         if capability is not None and capability._store is self:
-            return normalize_binding(capability._binding)
+            return normalize_binding(capability._binding, self._settings.extra)
         try:
             binding = self._binder()
             if inspect.isawaitable(binding):
@@ -343,7 +355,7 @@ class Store:
             raise  # already says who or what was refused
         except Exception as err:
             raise NoBindingError("no binding on this call") from err
-        return normalize_binding(binding)
+        return normalize_binding(binding, self._settings.extra)
 
     def _read_plan(self, binding: Binding) -> _Plan:
         role = self._roles.read(binding.mode)
@@ -378,6 +390,7 @@ class Store:
             # Installed in every transaction and empty in a read one, so a
             # write policy that reads it fails closed there.
             settings.write_reach, ",".join(write_reach),
+            *(value for name in settings.extra for value in (name, binding.settings[name])),
         )
 
 
@@ -465,15 +478,23 @@ async def _execute(owner: Any, plan: _Plan, fn, tx_type: type, result: Transacti
 ROLE_REFUSED = ("42501", "22023")
 
 
+def _extra_settings_sql(first: int, count: int, *, cleared: bool = False) -> str:
+    """The transaction-local set_config of each declared extra setting,
+    appended to the statement that binds a transaction, numbered from first."""
+    if cleared:
+        return "".join(f", set_config(${first + i}, '', true)" for i in range(count))
+    return "".join(f", set_config(${first + 2 * i}, ${first + 2 * i + 1}, true)" for i in range(count))
+
+
 async def _install_binding(connection: Any, settings: tuple[Any, ...]) -> None:
     """The one statement that binds a transaction: six transaction-local
-    settings and the role, which is SET LOCAL ROLE with the name as a
-    parameter."""
+    settings, the declared extra settings and the role, which is SET LOCAL
+    ROLE with the name as a parameter."""
     try:
         await connection.execute(
             "SELECT set_config($1, $2, true), set_config($3, $4, true), set_config($5, $6, true), "
             "set_config($7, $8, true), set_config($9, $10, true), set_config('role', $11, true), "
-            "set_config($12, $13, true)",
+            "set_config($12, $13, true)" + _extra_settings_sql(14, (len(settings) - 13) // 2),
             *settings,
         )
     except asyncpg.PostgresError as err:

@@ -65,6 +65,12 @@ var (
 	// this Store's write role for the mode is the two-role form's, which
 	// predates the write reach and has one role per mode.
 	ErrSplitBinding = fmt.Errorf("%w: this store's two-role form cannot confine writes more narrowly than reads", ErrUnauthorized)
+	// ErrUndeclaredSetting: the binding carries a setting this Store was not
+	// built WithExtraSettings to install.
+	ErrUndeclaredSetting = fmt.Errorf("%w: the binding carries a setting this store did not declare", ErrUnauthorized)
+	// ErrInvalidSettingValue: a value in the binding's Settings contains a NUL
+	// byte, which no Postgres setting can hold.
+	ErrInvalidSettingValue = fmt.Errorf("%w: a setting value in the binding contains a NUL byte", ErrUnauthorized)
 )
 
 // Mode selects, with Access, which of the Store's roles a transaction assumes.
@@ -154,6 +160,14 @@ type Binding struct {
 	//
 	// Deprecated: set Access.
 	ReadOnly bool
+	// Settings are the values of the extra transaction-local settings the
+	// Store was built WithExtraSettings to install, by setting name. A key the
+	// Store did not declare is ErrUndeclaredSetting. A declared name missing
+	// here is installed as the empty string, so a policy reading it fails
+	// closed and nothing is inherited from an earlier transaction. A value may
+	// be empty or any string without a NUL byte; its meaning is the
+	// application's policies'.
+	Settings map[string]string
 }
 
 // RequestScope is the tenant and user admitted for a request. At least one is
@@ -182,11 +196,24 @@ func (bind BinderFunc) Bind(ctx context.Context) (Binding, error) { return bind(
 func FixedBinder(binding Binding) Binder {
 	binding.Reach = append([]string(nil), binding.Reach...)
 	binding.RequestScope = copyRequestScope(binding.RequestScope)
+	binding.Settings = copySettings(binding.Settings)
 	return BinderFunc(func(context.Context) (Binding, error) {
 		out := binding
 		out.RequestScope = copyRequestScope(binding.RequestScope)
+		out.Settings = copySettings(binding.Settings)
 		return out, nil
 	})
+}
+
+func copySettings(settings map[string]string) map[string]string {
+	if settings == nil {
+		return nil
+	}
+	copy := make(map[string]string, len(settings))
+	for name, value := range settings {
+		copy[name] = value
+	}
+	return copy
 }
 
 func copyRequestScope(scope *RequestScope) *RequestScope {
@@ -332,6 +359,25 @@ func WithBindingSettings(reachSetting, principalSetting, actorSetting string) Op
 		configuration.reachSetting = reachSetting
 		configuration.principalSetting = principalSetting
 		configuration.actorSetting = actorSetting
+		return nil
+	}
+}
+
+// WithExtraSettings declares further transaction-local settings a Store
+// installs from each Binding's Settings, in the same statement and with the
+// same lifetime as the partition and the principal: an application policy
+// that reads something the six built-in settings do not carry reads it from
+// one of these, never from a set_config of its own. Every declared name is
+// installed in every transaction, as the Binding's value or as the empty
+// string; Maintenance and Factory transactions install each one empty.
+//
+// Names are validated like the other setting names and may not repeat or
+// equal a built-in setting or an alias, ignoring case. Repeating this option
+// replaces its list; the caller's slice is copied.
+func WithExtraSettings(names ...string) Option {
+	declared := append([]string(nil), names...)
+	return func(configuration *config) error {
+		configuration.extraSettings = append([]string(nil), declared...)
 		return nil
 	}
 }
@@ -554,7 +600,7 @@ func (s *Store) Capability(binding Binding) (*Capability, error) {
 	if s == nil {
 		return nil, errors.New("Postgres store is not configured")
 	}
-	normalized, err := normalizeBinding(binding, s.config.implicitReadWrite)
+	normalized, err := normalizeBinding(binding, s.config.implicitReadWrite, s.config.extraSettings)
 	if err != nil {
 		return nil, err
 	}
@@ -585,7 +631,7 @@ func (s *Store) bind(ctx context.Context) (Binding, error) {
 		return Binding{}, ErrNoBinding
 	}
 	if bound, ok := ctx.Value(capabilityContextKey{}).(boundCapability); ok && bound.store == s {
-		return normalizeBinding(bound.binding, s.config.implicitReadWrite)
+		return normalizeBinding(bound.binding, s.config.implicitReadWrite, s.config.extraSettings)
 	}
 	binding, err := s.binder.Bind(ctx)
 	if err != nil {
@@ -594,15 +640,16 @@ func (s *Store) bind(ctx context.Context) (Binding, error) {
 		}
 		return Binding{}, errors.Join(ErrNoBinding, err)
 	}
-	return normalizeBinding(binding, s.config.implicitReadWrite)
+	return normalizeBinding(binding, s.config.implicitReadWrite, s.config.extraSettings)
 }
 
 // normalizeBinding validates a Binding and makes everything it leaves to a
 // default explicit. Everything refused here is refused before a connection is
 // acquired, and nothing here widens: a default is the narrower reading. The one
 // exception is opted into: implicitReadWrite reads a Binding that names no
-// access as ReadWrite.
-func normalizeBinding(binding Binding, implicitReadWrite bool) (Binding, error) {
+// access as ReadWrite. declared are the Store's extra settings: the returned
+// Binding's Settings is a fresh map holding exactly those names.
+func normalizeBinding(binding Binding, implicitReadWrite bool, declared []string) (Binding, error) {
 	// Explicit scopes are opaque IDs and must never be normalized into another
 	// identity. Copy them before retaining a capability or resolving a plan.
 	if binding.RequestScope != nil {
@@ -652,6 +699,9 @@ func normalizeBinding(binding Binding, implicitReadWrite bool) (Binding, error) 
 		binding.Access = ReadWrite
 	}
 	binding.ReadOnly = binding.Access == Read
+	if binding.Settings, err = normalizeSettings(binding.Settings, declared); err != nil {
+		return Binding{}, err
+	}
 	switch binding.WriteMode {
 	case 0:
 		binding.WriteMode = binding.Mode
@@ -685,6 +735,27 @@ func normalizeBinding(binding Binding, implicitReadWrite bool) (Binding, error) 
 		binding.WriteMode, binding.WriteReach = 0, nil
 	}
 	return binding, nil
+}
+
+// normalizeSettings returns a fresh map of every declared setting, empty where
+// the binding carries no value, and refuses what was not declared.
+func normalizeSettings(settings map[string]string, declared []string) (map[string]string, error) {
+	for name, value := range settings {
+		if !contains(declared, name) {
+			return nil, ErrUndeclaredSetting
+		}
+		if strings.ContainsRune(value, 0) {
+			return nil, ErrInvalidSettingValue
+		}
+	}
+	if len(declared) == 0 {
+		return nil, nil
+	}
+	normalized := make(map[string]string, len(declared))
+	for _, name := range declared {
+		normalized[name] = settings[name]
+	}
+	return normalized, nil
 }
 
 func normalizeReach(scopes []string) ([]string, error) {
@@ -753,6 +824,9 @@ func (s *Store) transactionScope(binding Binding, role string, writeReach []stri
 		userSetting: s.config.userSetting,
 		userID:      id,
 		userOnly:    userOnly,
+		// Installed by the same statement, after the role: see installBinding.
+		extraSettings: s.config.extraSettings,
+		extraValues:   binding.Settings,
 		bound: &boundScope{
 			reachSetting:      s.config.reachSetting,
 			reach:             strings.Join(binding.Reach, ","),
@@ -796,7 +870,8 @@ func isPrincipalKind(kind string) bool {
 }
 
 // installBinding is the one statement that binds a Store's transaction: six
-// transaction-local settings, any tenant aliases, and the role. The role is an
+// transaction-local settings, any tenant aliases, the declared extra settings,
+// and the role. The role is an
 // ordinary setting, so this is SET LOCAL ROLE with the name as a parameter.
 func installBinding(ctx context.Context, tx transaction, scope transactionScope) error {
 	bound := scope.bound

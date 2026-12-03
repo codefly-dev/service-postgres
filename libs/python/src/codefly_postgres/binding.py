@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import enum
-from dataclasses import dataclass, replace
+from collections.abc import Mapping
+from dataclasses import dataclass, field, replace
+from types import MappingProxyType
 
 from .errors import (
     InvalidReachError,
@@ -11,6 +13,7 @@ from .errors import (
     NoPartitionError,
     NoPrincipalError,
     NoReachError,
+    UndeclaredSettingError,
     UnknownAccessError,
     UnknownModeError,
     WriteExceedsReadError,
@@ -46,6 +49,10 @@ class Binding:
     actor: str = ""  # who is executing, recorded for audit; no policy reads it
     write_mode: Mode | None = None  # whose rows it writes, when narrower than mode
     write_reach: tuple[str, ...] | None = None  # the scopes it may write, when fewer than reach
+    # The values of the extra settings the Store declared in Settings.extra, by
+    # name. An undeclared key is UndeclaredSettingError; a declared name left
+    # out is installed as the empty string, never inherited.
+    settings: Mapping[str, str] | None = field(default=None, hash=False)
 
 
 @dataclass(frozen=True)
@@ -89,9 +96,11 @@ def access_roles(store: str) -> Roles:
     )
 
 
-def normalize_binding(binding: Binding) -> Binding:
+def normalize_binding(binding: Binding, extra: tuple[str, ...] = ()) -> Binding:
     """Validate a Binding and make every default explicit. Nothing here widens:
-    a default is the narrower reading."""
+    a default is the narrower reading. extra are the Store's declared extra
+    settings: the result's ``settings`` is a fresh read-only mapping holding
+    exactly those names."""
     if not isinstance(binding, Binding):
         raise NoBindingError("no binding on this call")
     # A partition is an opaque identity, not display text. Trimming it would
@@ -130,7 +139,18 @@ def normalize_binding(binding: Binding) -> Binding:
     return replace(
         binding, partition=partition, principal=principal, actor=actor,
         reach=reach, write_mode=write_mode, write_reach=write_reach,
+        settings=_normalize_settings(binding.settings, extra),
     )
+
+
+def _normalize_settings(settings: Mapping[str, str] | None, extra: tuple[str, ...]) -> Mapping[str, str]:
+    given = dict(settings or {})
+    for name, value in given.items():
+        if name not in extra:
+            raise UndeclaredSettingError(f"the binding carries setting {name!r}, which this store did not declare")
+        if not isinstance(value, str) or "\x00" in value:
+            raise UndeclaredSettingError(f"the value of setting {name!r} is not a string without a NUL byte")
+    return MappingProxyType({name: given.get(name, "") for name in extra})
 
 
 def _normalize_reach(scopes) -> tuple[str, ...]:
