@@ -28,7 +28,8 @@ rules:
       and the read-write connection and keep the Store (or Factory) it
       returns. In Python, call codefly_postgres.open_store the same way; a
       short-lived password, a cloud connector or TLS settings go in its
-      pool_options. Run each unit of tenant work through the Store's read or
+      pool_options, or in reader_pool_options and writer_pool_options when
+      they differ between the two logins. Run each unit of tenant work through the Store's read or
       write. For an SDK that owns its transactions or a session lease, use
       postgres.OpenPool in Go or codefly_postgres.open_pool in Python.
     dont: >-

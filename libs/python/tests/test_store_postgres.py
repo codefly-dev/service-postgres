@@ -431,6 +431,43 @@ async def test_pool_options_carry_a_token_password_and_a_connector(sandbox):
         )
 
 
+async def test_each_pool_takes_its_own_options(sandbox):
+    """Per-pool options reach their own login's pool only: each pool asks its
+    own password callable, and the label set per pool is the one its login's
+    sessions carry. The fixture trusts loopback, so this proves which callable
+    each pool calls, not that a server checked the token."""
+    asked = []
+
+    def token(login: str):
+        def password() -> str:
+            asked.append(login)
+            return "isolated-fixture-only"
+        return password
+
+    def without_password(url: str) -> str:
+        return url.replace(":isolated-fixture-only@", "@")
+
+    store, close = await open_store(
+        without_password(sandbox.read_only), without_password(sandbox.read_write), binding, sandbox.roles,
+        pool_options={"command_timeout": 5},
+        reader_pool_options={"password": token("reader"), "server_settings": {"application_name": "reader-pool"}},
+        writer_pool_options={"password": token("writer"), "server_settings": {"application_name": "writer-pool"}},
+    )
+
+    async def session(tx):
+        return await tx.fetchval("SELECT session_user || '|' || current_setting('application_name')")
+
+    try:
+        await store.verify_roles()
+        p = sandbox.prefix
+        assert await store.read(session) == f"{p}_ro|reader-pool"
+        assert await store.write(session) == f"{p}_rw|writer-pool"
+        assert await store.read(bodies) == "a-private,b-shared"
+        assert set(asked) == {"reader", "writer"}
+    finally:
+        await close()
+
+
 async def test_callers_cancelled_at_random_never_leave_anything_on_a_connection(sandbox):
     """A soak: many callers of two tenants share two connections, and a third
     of them are cancelled at a random moment. Afterwards every connection is
