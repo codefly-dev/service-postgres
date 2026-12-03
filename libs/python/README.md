@@ -97,13 +97,17 @@ granted, never an exemption from row security. Package `rowscope` forces row
 security on every table it protects. Go asks that once per new connection; Python asks it in every
 transaction, which costs one round trip.
 
+## Partition identity
+
+Python 0.1.3 preserves the partition exactly, including surrounding whitespace;
+only the empty string is refused. `tenant` and `tenant ` are different partitions.
+Earlier Python releases trimmed partitions: callers upgrading from those releases
+must supply the intended identity explicitly, never rely on the library to
+normalize it. Go parity is tracked separately in
+[#254](https://github.com/codefly-dev/service-postgres/issues/254).
+
 ## Rules that are the same in both
 
-- **Partition is an opaque identity.** Python 0.1.3 preserves it exactly,
-  including surrounding whitespace; only the empty string is refused.
-  `tenant` and `tenant ` are different partitions. Earlier Python releases
-  trimmed partitions: callers upgrading from those releases must supply the
-  intended identity explicitly, never rely on the library to normalize it.
 - **`access` is required.** A Binding that names neither `READ` nor
   `READ_WRITE` is `UnknownAccessError` before a connection is acquired.
 - **The callback is the transaction.** Returning commits; raising rolls back,
