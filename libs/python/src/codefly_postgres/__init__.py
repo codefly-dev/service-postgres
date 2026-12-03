@@ -21,6 +21,7 @@ from .errors import (
     WriteExceedsReadError,
 )
 from .maintenance import Maintenance, open_maintenance
+from .pool import open_pool
 from .retry import RetryPolicy, retry
 from .sqlstate import (
     is_check_violation,
@@ -54,5 +55,5 @@ __all__ = [
     "UnauthorizedError", "UnknownAccessError", "UnknownModeError", "WriteExceedsReadError", "WriteTx",
     "access_roles", "is_check_violation", "is_deadlock_detected", "is_foreign_key_violation",
     "is_insufficient_privilege", "is_not_null_violation", "is_retryable", "is_serialization_failure",
-    "is_unique_violation", "open_maintenance", "open_store", "retry", "sqlstate",
+    "is_unique_violation", "open_maintenance", "open_pool", "open_store", "retry", "sqlstate",
 ]

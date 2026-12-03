@@ -7,7 +7,9 @@ package `rowscope` is confined identically for a Go and a Python service.
 
 It covers the **bound transaction**: `Store`, `Binding`, read and write
 transactions, what only the owner of the transaction can do, and `Maintenance`
-for work that belongs to no caller. It does **not** yet have what the Go
+for background work that belongs to no caller. `open_pool` supplies the
+connection tier for SDK-owned transactions and session leases. It does **not**
+yet have what the Go
 library has for the connection itself — connection profiles, cloud identity
 (Cloud SQL connector, Entra tokens), trust anchors, connection policies — nor
 `Factory`. Until it does, a deployment that needs any of those passes
@@ -47,6 +49,7 @@ renamed = await store.write(rename)
 | `ReadTx` / `WriteTx` | inside `store.read` / `store.write` | the callback | yes, as a role and settings on the connection until commit or rollback |
 | `Capability` | `store.capability(binding)`, when a job is admitted | the job record | yes: one recorded Binding, honoured by its own Store only |
 | `Maintenance` | at startup, in the maintenance process only | the process | no, and its transactions carry none: one application role, every identity setting cleared |
+| `open_pool`'s asyncpg pool | at startup, for an SDK that owns its transactions or a session lease | the process | only the resolved connection's login; no binding or role is installed |
 
 Repository functions take a `ReadTx` or a `WriteTx`; a `WriteTx` is a `ReadTx`.
 
@@ -106,6 +109,52 @@ must supply the intended identity explicitly, never rely on the library to
 normalize it. Go parity is tracked separately in
 [#254](https://github.com/codefly-dev/service-postgres/issues/254).
 
+## A pool for an SDK that owns its transactions
+
+`open_pool` is the connection tier, like Go's `OpenPool`. Use it for an SDK's
+own transaction lifecycle or a session lease. In particular, an admission
+replay SDK may need a committed nonce reservation before a request is admitted;
+that operation has no application's tenant to bind and is not background
+maintenance. Keep replay rules in that SDK and give it the pool:
+
+```python
+from codefly_postgres import open_pool
+
+pool, close = await open_pool(
+    resolved_connection, min_size=1, max_size=4,
+    pool_options={"timeout": 15, "command_timeout": 5},
+)
+try:
+    replay = ReplayStore(pool)  # the SDK owns statements and transaction semantics
+    await serve(replay)
+finally:
+    await close()
+```
+
+It returns the native asyncpg pool and its async closer. A `SELECT 1` checks
+readiness before return, even with `min_size=0`; failed or cancelled startup
+terminates the pool. Closing waits for connections the caller holds; repeated
+closure is safe, and a cancelled close terminates remaining connections.
+Callers can put their shutdown deadline around `close()`.
+Failed parallel startup cancels and waits for sibling connection attempts,
+including connectors that return a connection after cancellation. Custom
+connect/init hooks must cooperate with cancellation and their configured
+timeouts; an arbitrary hook that never returns can prevent startup cleanup
+from completing. The package requires asyncpg 0.30 or later for its public
+`connect` hook.
+
+Pool sizing, TLS, `password` and `connect` callables, and connection/command
+timeouts retain asyncpg's behavior through `pool_options`. No connection
+profile or cloud identity implementation is added by this API. As with Go's
+connection tier, it grants no privileges, binds no tenant, assumes no role,
+and installs no transaction guard. The SDK owns transactions; single pool
+statements commit before returning under asyncpg's ordinary semantics.
+
+Tenant-scoped application work still belongs on `Store`, with its two logins,
+and cross-tenant background work on `Maintenance`. A pool is not a way to
+bypass their binding or role checks. Migrations and runtime login grants must
+limit the SDK to the objects it needs.
+
 ## Rules that are the same in both
 
 - **`access` is required.** A Binding that names neither `READ` nor
@@ -147,7 +196,7 @@ The package has its own version, tagged `libs/python/vX.Y.Z`. Until it is
 published under a name on a package index, a consumer pins that tag:
 
 ```
-codefly-postgres @ git+https://github.com/codefly-dev/service-postgres@libs/python/v0.1.4#subdirectory=libs/python
+codefly-postgres @ git+https://github.com/codefly-dev/service-postgres@libs/python/v0.1.5#subdirectory=libs/python
 ```
 
 A deployment whose connections need more than a URL passes `pool_options` to

@@ -196,7 +196,7 @@ func TestEveryDetectableRuleCatchesAViolationAndPassesTheLibrary(t *testing.T) {
 			t.Errorf("a Python test is reported: %+v", findings)
 		}
 	}
-	if findings := contract.Detect(python("app/db.py", []string{"codefly_postgres"}, []string{"codefly_postgres.open_store", "store.write", "tx.fetch"})); len(findings) != 0 {
+	if findings := contract.Detect(python("app/db.py", []string{"codefly_postgres"}, []string{"codefly_postgres.open_store", "store.write", "tx.fetch", "codefly_postgres.open_pool"})); len(findings) != 0 {
 		t.Errorf("correct use of the Python library is reported: %+v", findings)
 	}
 	// Whole contract, whole violating service: each detectable rule once.

@@ -17,6 +17,9 @@ jobs:
   store-postgres16:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    strategy:
+      matrix:
+        asyncpg: [minimum, latest]
     env:
       POSTGRES_TEST_IMAGE: postgres@sha256:fe03a7605299a34ddf5e4f285dff78c3d7190a576b3c6b46f2fcff69f4bffd54
     defaults:
@@ -25,6 +28,9 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - run: python3 -m venv .venv && .venv/bin/pip install --quiet -e '.[dev]'
+      - name: Exercise the supported minimum driver
+        if: matrix.asyncpg == 'minimum'
+        run: .venv/bin/pip install --quiet asyncpg==0.30.0
       - run: docker pull "$POSTGRES_TEST_IMAGE"
       # The same loopback-only, trust-authenticated fixture the Go suite uses.
       # CI is set, so a test that cannot reach it fails instead of skipping.
