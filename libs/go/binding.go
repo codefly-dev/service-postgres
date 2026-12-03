@@ -35,6 +35,10 @@ var (
 	ErrNoPartition = fmt.Errorf("%w: the binding has an empty partition", ErrUnauthenticated)
 	// ErrNoPrincipal: the binding names no principal, or not as "kind:id".
 	ErrNoPrincipal = fmt.Errorf("%w: the binding's principal is not a kind:id reference", ErrUnauthenticated)
+	// ErrNoRequestScope: an explicit request scope names neither tenant nor user.
+	ErrNoRequestScope = fmt.Errorf("%w: the request scope names neither tenant nor user", ErrUnauthenticated)
+	// ErrConflictingScope: a binding specifies both Partition and RequestScope.
+	ErrConflictingScope = fmt.Errorf("%w: partition and request scope cannot both be specified", ErrUnauthorized)
 	// ErrUnknownMode: the binding's mode is not one this package defines. The
 	// zero Mode is unknown on purpose: a Binding nobody decided opens nothing.
 	ErrUnknownMode = fmt.Errorf("%w: the binding has an unknown mode", ErrUnauthorized)
@@ -116,8 +120,13 @@ func (access Access) String() string {
 // it reaches this package, by whatever adapts the application's verified
 // caller: nothing here chooses a mode, and no repository is handed one.
 type Binding struct {
-	// Partition is the wall no transaction crosses. Required.
+	// Partition is the wall no transaction crosses. Required unless RequestScope
+	// explicitly supplies tenant/user request authority instead.
 	Partition string
+	// RequestScope explicitly binds tenant/user request authority independently
+	// of Principal. When set, Partition must be empty. A nil RequestScope keeps
+	// the ordinary partition and principal-ID projection.
+	RequestScope *RequestScope
 	// Principal is whose rows, as "kind:id". Required.
 	Principal string
 	// Reach is the scopes the transaction may read. An empty reach is
@@ -147,6 +156,16 @@ type Binding struct {
 	ReadOnly bool
 }
 
+// RequestScope is the tenant and user admitted for a request. At least one is
+// required; an absent dimension is installed as an empty transaction-local
+// setting, never inherited from the connection. IDs are opaque and unchanged.
+// A tenant-only request leaves UserID empty; a user-only request leaves TenantID
+// empty. Principal still identifies whose bound transaction this is.
+type RequestScope struct {
+	TenantID string
+	UserID   string
+}
+
 // Binder resolves the already decided Binding of a call from its context.
 type Binder interface {
 	Bind(context.Context) (Binding, error)
@@ -162,7 +181,20 @@ func (bind BinderFunc) Bind(ctx context.Context) (Binding, error) { return bind(
 // Binding per call.
 func FixedBinder(binding Binding) Binder {
 	binding.Reach = append([]string(nil), binding.Reach...)
-	return BinderFunc(func(context.Context) (Binding, error) { return binding, nil })
+	binding.RequestScope = copyRequestScope(binding.RequestScope)
+	return BinderFunc(func(context.Context) (Binding, error) {
+		out := binding
+		out.RequestScope = copyRequestScope(binding.RequestScope)
+		return out, nil
+	})
+}
+
+func copyRequestScope(scope *RequestScope) *RequestScope {
+	if scope == nil {
+		return nil
+	}
+	copy := *scope
+	return &copy
 }
 
 // Roles names the NOLOGIN roles the application's migrations created, one per
@@ -571,11 +603,22 @@ func (s *Store) bind(ctx context.Context) (Binding, error) {
 // exception is opted into: implicitReadWrite reads a Binding that names no
 // access as ReadWrite.
 func normalizeBinding(binding Binding, implicitReadWrite bool) (Binding, error) {
+	// Explicit scopes are opaque IDs and must never be normalized into another
+	// identity. Copy them before retaining a capability or resolving a plan.
+	if binding.RequestScope != nil {
+		if binding.Partition != "" {
+			return Binding{}, ErrConflictingScope
+		}
+		if binding.RequestScope.TenantID == "" && binding.RequestScope.UserID == "" {
+			return Binding{}, ErrNoRequestScope
+		}
+		binding.RequestScope = copyRequestScope(binding.RequestScope)
+	}
 	binding.Principal = strings.TrimSpace(binding.Principal)
 	binding.Actor = strings.TrimSpace(binding.Actor)
 	// Partition is an opaque identity. Check for absence without changing
 	// the value installed in RLS settings or collapsing neighboring tenants.
-	if strings.TrimSpace(binding.Partition) == "" {
+	if binding.RequestScope == nil && strings.TrimSpace(binding.Partition) == "" {
 		if binding.Principal == "" && binding.Mode == 0 && len(binding.Reach) == 0 {
 			return Binding{}, ErrNoBinding
 		}
@@ -694,14 +737,21 @@ func (s *Store) writeScope(binding Binding) (transactionScope, error) {
 
 func (s *Store) transactionScope(binding Binding, role string, writeReach []string) transactionScope {
 	_, id, _ := strings.Cut(binding.Principal, ":")
+	tenant := binding.Partition
+	userOnly := false
+	if binding.RequestScope != nil {
+		tenant, id = binding.RequestScope.TenantID, binding.RequestScope.UserID
+		userOnly = tenant == ""
+	}
 	return transactionScope{
 		tenantSetting:        s.config.tenantSetting,
 		tenantSettingAliases: s.config.tenantSettingAliases,
-		tenantID:             binding.Partition,
+		tenantID:             tenant,
 		// The setting existing policies read keeps its existing, bare value
 		// until the last of them reads the principal reference instead.
 		userSetting: s.config.userSetting,
 		userID:      id,
+		userOnly:    userOnly,
 		bound: &boundScope{
 			reachSetting:      s.config.reachSetting,
 			reach:             strings.Join(binding.Reach, ","),

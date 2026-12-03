@@ -150,6 +150,41 @@ refusal to assume the role is reported as.
 replaying what its admission recorded. It is opaque, attaches to a context,
 carries its access with it, and is honoured by the Store that minted it alone.
 
+### Requests scoped to a user, a tenant, or both
+
+Some applications have personal rows before a person belongs to a tenant, and
+tenant-wide work that carries no personal-row authority. Such requests opt into
+`Binding.RequestScope` instead of `Partition`:
+
+```go
+binding := postgres.Binding{
+    RequestScope: &postgres.RequestScope{UserID: admittedUser},
+    Principal: "service:accounts", Reach: []string{"personal-data"},
+    Mode: postgres.Privileged, Access: postgres.ReadWrite,
+}
+```
+
+`RequestScope{TenantID: tenant}` binds the tenant and clears the user setting;
+`RequestScope{UserID: user}` binds the user and clears the tenant setting; naming
+both binds both. IDs are opaque and preserved exactly. The scope is copied when
+a capability or fixed binder retains it, so changing the caller's struct cannot
+change admitted authority. The `Principal` still carries the real `kind:id`
+identity; its bare ID does not become personal-row authority in this explicit
+form. `Reach`, `Mode`, `Access` and their role checks stay required.
+
+An explicit scope with neither dimension is `ErrNoRequestScope`; specifying
+`Partition` beside it is `ErrConflictingScope`. A nil `RequestScope` preserves
+the original contract: a nonempty partition is required and the principal's
+bare ID becomes the user setting. This does not make unbound requests valid.
+
+The application's policies must enforce the scope it declares. A user-only
+transaction sees no rows through a tenant policy, and a tenant-only transaction
+sees no rows through a personal-user policy. The standard `rowscope` policies
+remain partition-based; this API does not turn them into personal-user policies.
+`ScopedAdvisoryLock` keeps the existing tenant key for tenant-bearing requests.
+User-only requests use a separate, user-specific key, so equal-spelled users and
+tenants do not collide and distinct users never share an empty-tenant key.
+
 `Open`, `NewFactory`, `Maintenance` and every existing option are unchanged.
 
 ### Renaming a tenant setting during a rolling migration

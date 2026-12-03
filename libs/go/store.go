@@ -381,7 +381,8 @@ func (w *Writer) InTransaction(ctx context.Context, fn func(context.Context, Wri
 		return errors.New("write transaction callback is required")
 	}
 	return runTransaction(ctx, w.plan, pgx.ReadWrite, func(ctx context.Context, tx transaction) error {
-		return fn(ctx, writeTx{tx: tx, tenantSetting: w.plan.scope.tenantSetting, savepoints: new(int)})
+		return fn(ctx, writeTx{tx: tx, tenantSetting: w.plan.scope.tenantSetting,
+			userSetting: w.plan.scope.userSetting, userOnly: w.plan.scope.userOnly, savepoints: new(int)})
 	})
 }
 
@@ -394,6 +395,9 @@ type transactionScope struct {
 	tenantID             string
 	userSetting          string
 	userID               string
+	// userOnly gives personal requests a lock namespace isolated from tenants
+	// and other users. Tenant-bearing requests retain their existing lock keys.
+	userOnly bool
 	// bound is set by a Store alone: the rest of a Binding and the role of its
 	// mode and access.
 	bound *boundScope
@@ -446,6 +450,8 @@ func (r readTx) SendBatch(ctx context.Context, batch *pgx.Batch) (pgx.BatchResul
 type writeTx struct {
 	tx            transaction
 	tenantSetting string
+	userSetting   string
+	userOnly      bool
 	// savepoints numbers the transaction's savepoints, so nested ones are distinct.
 	savepoints *int
 }
@@ -497,7 +503,8 @@ func (w writeTx) CopyIntoTemporaryTable(ctx context.Context, table string, colum
 }
 
 // ScopedAdvisoryLock serializes a logical resource inside the authenticated
-// tenant without exposing that tenant to application code. Namespace and
+// tenant (or user, for an explicitly user-only request) without exposing that
+// identity to application code. Namespace and
 // components are encoded as an unambiguous tuple before Postgres maps it onto
 // its transaction-scoped 64-bit advisory-lock space.
 func (w writeTx) ScopedAdvisoryLock(ctx context.Context, namespace string, components ...string) error {
@@ -509,16 +516,22 @@ func (w writeTx) ScopedAdvisoryLock(ctx context.Context, namespace string, compo
 	if err != nil {
 		return fmt.Errorf("encode scoped Postgres advisory lock: %w", err)
 	}
+	setting := w.tenantSetting
+	if w.userOnly {
+		setting = w.userSetting
+	}
 	_, err = w.tx.Exec(ctx, `
 		SELECT pg_advisory_xact_lock(hashtextextended(
 			jsonb_build_array(
-				NULLIF(current_setting($1, true), ''),
+				CASE WHEN $4::boolean
+					THEN jsonb_build_object('user', NULLIF(current_setting($1, true), ''))
+					ELSE to_jsonb(NULLIF(current_setting($1, true), '')) END,
 				$2::text,
 				$3::jsonb
 			)::text,
 			0
 		))
-	`, w.tenantSetting, namespace, string(encoded))
+	`, setting, namespace, string(encoded), w.userOnly)
 	if err != nil {
 		return fmt.Errorf("acquire scoped Postgres advisory lock: %w", err)
 	}
