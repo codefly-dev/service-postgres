@@ -152,7 +152,10 @@ rules:
       Return the right principal from your Authenticator, and use
       Factory.RequireTenant or Factory.RequireUser when a handler must assert
       who it is serving. Trusted background work for one tenant takes a
-      Workload from a WorkloadIssuer.
+      Workload from a WorkloadIssuer. A maintenance transaction that must act
+      as a second application role declares it with WithMaintenanceRoles and
+      switches with postgres.AsRole, which binds and restores the role and
+      scope itself.
     dont: >-
       Run set_config, SET or SET LOCAL on the scope settings, or SET ROLE, in
       application SQL.

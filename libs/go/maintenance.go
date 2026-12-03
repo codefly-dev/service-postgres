@@ -3,6 +3,7 @@ package postgres
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"sync"
 
@@ -111,6 +112,10 @@ func OpenMaintenance(ctx context.Context, connection, applicationRole string, op
 		closeDialer()
 		return nil, nil, err
 	}
+	if slices.Contains(c.maintenanceRoles, applicationRole) {
+		closeDialer()
+		return nil, nil, errors.New("maintenance roles must differ from the maintenance application role")
+	}
 	if role := pc.ConnConfig.RuntimeParams["role"]; role != "" && role != applicationRole {
 		closeDialer()
 		return nil, nil, errors.New("maintenance application role conflicts with connection")
@@ -122,20 +127,19 @@ func OpenMaintenance(ctx context.Context, connection, applicationRole string, op
 	// Qualify each new backend, including after a reconnect or credential rotation.
 	qualify := func(ctx context.Context, conn *pgx.Conn) error {
 		var safe bool
-		err := conn.QueryRow(ctx, `SELECT current_user=$1 AND NOT a.rolcanlogin
-		 AND NOT (a.rolsuper OR a.rolcreatedb OR a.rolcreaterole OR a.rolreplication OR a.rolbypassrls)
-		 AND NOT (l.rolsuper OR l.rolcreatedb OR l.rolcreaterole OR l.rolreplication OR l.rolbypassrls)
-		 AND d.datdba NOT IN (a.oid,l.oid)
-		 AND NOT EXISTS (SELECT FROM pg_class c
-		   WHERE c.relkind IN ('r','p') AND c.relrowsecurity AND NOT c.relforcerowsecurity
-		     AND (pg_has_role(a.oid, c.relowner, 'MEMBER') OR pg_has_role(l.oid, c.relowner, 'MEMBER')))
-		 FROM pg_roles a, pg_roles l, pg_database d
-		 WHERE a.rolname=current_user AND l.rolname=session_user AND d.datname=current_database()`, applicationRole).Scan(&safe)
+		err := conn.QueryRow(ctx, `SELECT current_user=$1 AND `+maintenanceRoleQualified, applicationRole).Scan(&safe)
 		if err != nil {
 			return errors.New("cannot qualify maintenance Postgres role")
 		}
 		if !safe {
 			return errors.New("maintenance requires a restricted login and a non-owner application group that owns no table whose row security is not forced")
+		}
+		// Every role AsRole may switch to is judged exactly as the primary
+		// one, and the login must be able to SET to it now, not at first use.
+		for _, role := range c.maintenanceRoles {
+			if err := qualifyMaintenanceRole(ctx, conn, role); err != nil {
+				return err
+			}
 		}
 		return nil
 	}
@@ -170,7 +174,7 @@ func OpenMaintenance(ctx context.Context, connection, applicationRole string, op
 func (m *Maintenance) scope() transactionScope {
 	// Clear tenant/user settings transaction-locally, including when a connection
 	// arrived with session defaults. RLS can authorize only the explicit role.
-	return transactionScope{tenantSetting: m.config.tenantSetting, tenantSettingAliases: m.config.tenantSettingAliases, userSettingAliases: m.config.userSettingAliases, userSetting: m.config.userSetting, maintenanceRole: m.applicationRole}
+	return transactionScope{tenantSetting: m.config.tenantSetting, tenantSettingAliases: m.config.tenantSettingAliases, userSettingAliases: m.config.userSettingAliases, userSetting: m.config.userSetting, maintenanceRole: m.applicationRole, maintenanceRoles: m.config.maintenanceRoles}
 }
 
 func (m *Maintenance) Reader(ctx context.Context) (*Reader, error) {

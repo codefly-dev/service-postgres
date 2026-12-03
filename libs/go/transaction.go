@@ -68,6 +68,9 @@ func (w writeTx) Savepoint(ctx context.Context, fn func(context.Context, WriteTx
 	if ctx == nil || w.tx == nil || w.savepoints == nil || fn == nil {
 		return errors.New("scoped Postgres savepoint requires a transaction, a context and a callback")
 	}
+	if err := w.usable(); err != nil {
+		return err
+	}
 	// The name is this package's own nesting depth: nothing of the caller's
 	// is in it, and siblings reuse it once released.
 	*w.savepoints++
