@@ -213,6 +213,14 @@ For self-hosted password plans, the same delegated policy applies directly to th
 managed read-only login. The login explicitly selects its application reader
 role per transaction. Additional writer logins do not grant it direct SELECT.
 
+A declared legacy reader login may delegate to the same SELECT-only application
+role as the managed read-only login. This supports rolling upgrades: existing
+sessions keep their application reader role while new sessions use the managed
+read-only credential. Each additional login reconciles only its own authority;
+it does not repeat or broaden the primary reader's grants. The agent regression
+`TestDeclaredReaderSurvivesManagedReaderDelegationDocker` exercises that transition
+with an already-connected legacy session and a fresh managed-reader session.
+
 Reader delegation is exclusive: the group has CONNECT/USAGE, no direct table or
 sequence privileges, and no default SELECT. Sessions explicitly select the
 application reader role, just as they select an application writer role. An empty
