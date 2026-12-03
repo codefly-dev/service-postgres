@@ -46,8 +46,9 @@ func WithWriteIsolation(level pgx.TxIsoLevel) Option {
 // and the owning service's role reconciler define its exact database access.
 // There is no synthetic tenant and no admin/migration API or exposed pool.
 type Maintenance struct {
-	backend transactionBeginner
-	config  config
+	backend         transactionBeginner
+	config          config
+	applicationRole string
 }
 
 // NewMaintenance binds a preconfigured pool at a trusted composition boundary,
@@ -162,13 +163,14 @@ func OpenMaintenance(ctx context.Context, connection, applicationRole string, op
 		closePool()
 		return nil, nil, profileConnectionError(c.maintenanceProfile, err)
 	}
+	maintenance.applicationRole = applicationRole
 	return maintenance, closePool, nil
 }
 
 func (m *Maintenance) scope() transactionScope {
 	// Clear tenant/user settings transaction-locally, including when a connection
 	// arrived with session defaults. RLS can authorize only the explicit role.
-	return transactionScope{tenantSetting: m.config.tenantSetting, tenantSettingAliases: m.config.tenantSettingAliases, userSetting: m.config.userSetting}
+	return transactionScope{tenantSetting: m.config.tenantSetting, tenantSettingAliases: m.config.tenantSettingAliases, userSetting: m.config.userSetting, maintenanceRole: m.applicationRole}
 }
 
 func (m *Maintenance) Reader(ctx context.Context) (*Reader, error) {

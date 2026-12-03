@@ -671,7 +671,8 @@ argument, so everything in it is safe as a metric label.
 
 `OpenMaintenance(ctx, connection, applicationRole, options...)` opens a separate
 capability for background cleanup, queue discovery or reconciliation. It uses the
-same Reader/Writer transaction implementation, clears tenant/user settings locally,
+same Reader/Writer transaction implementation, restores its selected application
+role transaction-locally before every callback, clears tenant/user settings locally,
 and does not invent a tenant or grant database privileges. Application migrations
 own table grants and any explicit maintenance RLS policy. Every new connection
 checks that the selected role cannot log in, that neither the login nor selected
@@ -681,7 +682,8 @@ Raw pools and migration APIs are not exposed. Keep Maintenance out of request
 handlers; they continue to receive only the authenticated Factory.
 
 `NewMaintenance` supports trusted preconfigured pool compositions and tests, just
-as `NewFactory` does; that caller owns pool closure and privilege qualification.
+as `NewFactory` does; that caller owns pool closure, role selection and privilege
+qualification.
 `OpenMaintenance` owns an idempotent closer and accepts the existing token-provider
 and operation-timeout options. Neither constructor issues a new login credential
 or makes a request writer's credential less privileged. Separate process/secret

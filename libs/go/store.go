@@ -386,6 +386,9 @@ func (w *Writer) InTransaction(ctx context.Context, fn func(context.Context, Wri
 }
 
 type transactionScope struct {
+	// maintenanceRole is captured by OpenMaintenance; trusted NewMaintenance
+	// compositions retain responsibility for their own role selection.
+	maintenanceRole      string
 	tenantSetting        string
 	tenantSettingAliases []string
 	tenantID             string
@@ -680,6 +683,13 @@ func executeTransaction(
 }
 
 func installScope(ctx context.Context, tx transaction, scope transactionScope) error {
+	if scope.maintenanceRole != "" {
+		// A callback may have changed the session role. Reassert the capability's
+		// role locally on every transaction, before any application work runs.
+		if _, err := tx.Exec(ctx, `SELECT set_config('role', $1, true)`, scope.maintenanceRole); err != nil {
+			return fmt.Errorf("install Postgres maintenance role: %w", err)
+		}
+	}
 	if scope.bound != nil {
 		if err := installBinding(ctx, tx, scope); err != nil {
 			return fmt.Errorf("install Postgres transaction binding: %w", err)
