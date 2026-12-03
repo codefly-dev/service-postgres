@@ -11,6 +11,7 @@ import (
 	builderv1 "github.com/codefly-dev/core/generated/go/codefly/services/builder/v1"
 	"github.com/codefly-dev/core/resources"
 	"github.com/codefly-dev/service-postgres/libs/go/bootstrap"
+	"github.com/lib/pq"
 	"github.com/stretchr/testify/require"
 	"gopkg.in/yaml.v3"
 )
@@ -352,4 +353,60 @@ func TestBuildStagesEachDeclaredLoginForTheRunner(t *testing.T) {
 	require.Len(t, logins, 1)
 	require.Equal(t, defaultBootstrapReadinessSeconds, staged.ReadinessSeconds)
 	require.Equal(t, []bootstrap.SelfHostedLogin{{Role: logins[0].role, PasswordVariable: logins[0].passwordKey, ReadWriteRoles: []string{"app_runtime"}}}, staged.Logins)
+}
+
+// The library upgrade must reach the actual agent, including the legacy
+// named reader a rolling deployment still uses.
+func TestDeclaredReaderSurvivesManagedReaderDelegationDocker(t *testing.T) {
+	ctx := t.Context()
+	fixture := newPostgresFixture(t, ctx, resources.NewRuntimeContextContainer())
+	runtime, init := fixture.start(t, ctx)
+	owner, err := openPostgresCapabilityProbe(ctx, runtime.connection)
+	require.NoError(t, err)
+	defer owner.Close()
+	const writerRole, readerRole = "app_transition_writer", "app_transition_reader"
+	require.NoError(t, owner.InstallDelegatedWriteRole(ctx, writerRole, fixture.serviceName))
+	_, err = owner.db.ExecContext(ctx, "CREATE ROLE "+readerRole+" NOLOGIN; GRANT USAGE ON SCHEMA public TO "+readerRole+"; GRANT SELECT ON "+pq.QuoteIdentifier(fixture.serviceName)+" TO "+readerRole)
+	require.NoError(t, err)
+	runtime.RuntimeReadWriteRoles = []string{writerRole}
+	runtime.RuntimeLogins = []RuntimeLogin{{Name: "reader", ReadWriteRoles: []string{readerRole}}}
+	runtime.loginPasswords = map[string]string{"reader": "fixture-legacy-reader"}
+	require.NoError(t, runtime.ensureRuntimeAccess(ctx))
+	configuration, err := resources.ExtractConfiguration(init.RuntimeConfigurations, resources.NewRuntimeContextNative())
+	require.NoError(t, err)
+	writerConnection, err := resources.GetConfigurationValue(ctx, configuration, "postgres", readWriteConnectionKey)
+	require.NoError(t, err)
+	readerConnection, err := resources.GetConfigurationValue(ctx, configuration, "postgres", readOnlyConnectionKey)
+	require.NoError(t, err)
+	logins, err := runtime.runtimeLogins()
+	require.NoError(t, err)
+	legacyDSN, err := url.Parse(writerConnection)
+	require.NoError(t, err)
+	legacyDSN.User = url.UserPassword(logins[0].role, runtime.loginPasswords["reader"])
+	legacy, err := openPostgresCapabilityProbe(ctx, legacyDSN.String())
+	require.NoError(t, err)
+	defer legacy.Close()
+	// Hold an old pod's already-connected session across the reconciliation.
+	session, err := legacy.db.Conn(ctx)
+	require.NoError(t, err)
+	defer session.Close()
+	var role string
+	require.NoError(t, session.QueryRowContext(ctx, "SELECT current_user").Scan(&role))
+	require.Equal(t, readerRole, role)
+	runtime.RuntimeReadOnlyRoles = &[]string{readerRole}
+	require.NoError(t, runtime.ensureRuntimeAccess(ctx))
+	require.NoError(t, runtime.ensureRuntimeAccess(ctx))
+	var count int
+	require.NoError(t, session.QueryRowContext(ctx, "SELECT count(*) FROM "+pq.QuoteIdentifier(fixture.serviceName)).Scan(&count))
+	reader, err := openPostgresCapabilityProbe(ctx, readerConnection)
+	require.NoError(t, err)
+	defer reader.Close()
+	tx, err := reader.db.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	defer tx.Rollback()
+	_, err = tx.ExecContext(ctx, "SET LOCAL ROLE "+readerRole)
+	require.NoError(t, err)
+	require.NoError(t, tx.QueryRowContext(ctx, "SELECT count(*) FROM "+pq.QuoteIdentifier(fixture.serviceName)).Scan(&count))
+	_, err = tx.ExecContext(ctx, "SET LOCAL ROLE "+writerRole)
+	require.Error(t, err)
 }
