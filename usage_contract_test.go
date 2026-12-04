@@ -36,6 +36,11 @@ func TestTheAgentAdvertisesItsUsageContractVerbatim(t *testing.T) {
 	}
 }
 
+// promoted are the rules raised from a warning to an error, each once every
+// consumer complied. PG-OPEN-001: every module reaches Postgres through the
+// library (obin-ai/handbook#471).
+var promoted = map[string]bool{"PG-OPEN-001": true}
+
 // A rule ID is permanent: an exception names it and a finding reports it.
 // Adding a rule adds a line here; removing or renaming one is a decision.
 func TestTheUsageRulesAreTheOnesPublished(t *testing.T) {
@@ -49,9 +54,15 @@ func TestTheUsageRulesAreTheOnesPublished(t *testing.T) {
 			t.Errorf("rule %d is %s, want %s", i+1, contract.Rules[i].ID, id)
 		}
 		// A rule is introduced as a warning: a consumer pinning this release
-		// has had no earlier one in which to hear about it.
-		if contract.Rules[i].Severity != usagecontract.SeverityWarn {
-			t.Errorf("%s is introduced as %s; a new rule starts as %s", id, contract.Rules[i].Severity, usagecontract.SeverityWarn)
+		// has had no earlier one in which to hear about it. It becomes an
+		// error only once every consumer complies, and only by a decision
+		// named here.
+		want := usagecontract.SeverityWarn
+		if promoted[id] {
+			want = usagecontract.SeverityError
+		}
+		if contract.Rules[i].Severity != want {
+			t.Errorf("%s is %s, want %s", id, contract.Rules[i].Severity, want)
 		}
 	}
 }
