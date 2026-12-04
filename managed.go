@@ -80,10 +80,11 @@ type managedDeployment struct {
 	Instance string
 	// OwnerPrincipal is the service account the migration Job runs as;
 	// OwnerLogin is its Cloud SQL login, the email without its suffix.
-	OwnerPrincipal string
-	OwnerLogin     string
-	RuntimeLogins  []string
-	ReaderLogins   []string
+	OwnerPrincipal  string
+	OwnerLogin      string
+	RuntimeLogins   []string
+	ReaderLogins    []string
+	NamedPrincipals map[string]string
 }
 
 // storeDeploymentOf reads the environment's declaration about this store from
@@ -123,10 +124,14 @@ func storeDeploymentOf(configuration *v0.Configuration, environment string) (*ma
 			return nil, fmt.Errorf("the environment declares this store managed but its %s has no %s: a managed store renders its migration and nothing else, so it is refused rather than deployed in the cluster", managedServiceInformation, key)
 		}
 	}
-	if (values[managedAuthModeKey] == "external-identity-scoped") != (values[managedReadersKey] != "") {
+	named := values[managedAuthModeKey] == "external-identity-named"
+	if named != (values["named-principals"] != "") {
+		return nil, fmt.Errorf("named principal mapping requires external-identity-named mode")
+	}
+	if !named && (values[managedAuthModeKey] == "external-identity-scoped") != (values[managedReadersKey] != "") {
 		return nil, fmt.Errorf("external-identity-scoped requires read-only principals")
 	}
-	if values[managedAuthModeKey] != managedAuthMode && values[managedAuthModeKey] != "external-identity-scoped" {
+	if !named && values[managedAuthModeKey] != managedAuthMode && values[managedAuthModeKey] != "external-identity-scoped" {
 		return nil, fmt.Errorf("managed store %s %q: the only managed mode is %q, where the cloud issues every credential", managedAuthModeKey, values[managedAuthModeKey], managedAuthMode)
 	}
 	if _, err := instance.ParseConnName(values[managedInstanceKey]); err != nil {
@@ -169,6 +174,24 @@ func storeDeploymentOf(configuration *v0.Configuration, environment string) (*ma
 	}
 	if len(readers) != 0 {
 		return nil, fmt.Errorf("read-only principals must be consumers of this store")
+	}
+	if named {
+		var principals map[string]string
+		if err := json.Unmarshal([]byte(values["named-principals"]), &principals); err != nil || len(principals) == 0 {
+			return nil, fmt.Errorf("invalid named-principals mapping")
+		}
+		managed.NamedPrincipals = make(map[string]string, len(principals))
+		for name, email := range principals {
+			login, err := cloudSQLLogin("named-principals", email)
+			if err != nil {
+				return nil, err
+			}
+			if !validRuntimeLoginName(name) || seen[login] {
+				return nil, fmt.Errorf("invalid or overlapping named principal %q", name)
+			}
+			seen[login] = true
+			managed.NamedPrincipals[name] = login
+		}
 	}
 	slices.Sort(managed.ReaderLogins)
 	slices.Sort(managed.RuntimeLogins)
@@ -263,7 +286,16 @@ func (s *Builder) managedBinding(managed *managedDeployment) (string, error) {
 		return "", err
 	}
 	digest := sha256.Sum256(artifact)
+	if len(managed.NamedPrincipals) != len(plan.access.namedLogins) {
+		return "", fmt.Errorf("managed named principals must match declared runtime logins")
+	}
+	for _, login := range plan.access.namedLogins {
+		if managed.NamedPrincipals[login.Name] == "" {
+			return "", fmt.Errorf("missing managed principal for %q", login.Name)
+		}
+	}
 	encoded, err := json.Marshal(bootstrap.Binding{
+		NamedPrincipals:     managed.NamedPrincipals,
 		PlanSHA256:          hex.EncodeToString(digest[:]),
 		PlanDigest:          plan.artifact().Digest,
 		OwnerRole:           managed.OwnerLogin,
