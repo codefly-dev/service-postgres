@@ -51,6 +51,7 @@ type schemaFile struct {
 // schemaAccess carries the runtime-role grant inputs. Both the local reconciler
 // and the bootstrap image's runtime-access.sql are driven from these values.
 type schemaAccess struct {
+	namedLogins    []schemaplan.NamedLogin
 	readOnlyRoles  []string
 	readOnlyRole   string
 	readWriteRole  string
@@ -72,6 +73,13 @@ func buildSchemaPlan(prerequisites *schemaPrerequisites, settings *Settings) (*s
 	access, err := resolveSchemaAccess(settings)
 	if err != nil {
 		return nil, err
+	}
+	logins, err := resolveRuntimeLogins(settings)
+	if err != nil {
+		return nil, err
+	}
+	for _, login := range logins {
+		access.namedLogins = append(access.namedLogins, schemaplan.NamedLogin{Name: login.name, Group: login.role, Roles: login.readWriteRoles})
 	}
 	plan := &schemaPlan{
 		database:   settings.DatabaseName,
@@ -270,6 +278,7 @@ func (p *schemaPlan) artifactWithoutDigest() schemaPlanArtifact {
 		Extensions:      extensions,
 		Lineages:        lineages,
 		Access: schemaAccessArtifact{
+			NamedLogins:    p.access.namedLogins,
 			ReaderGrants:   readerGrants,
 			ReadOnlyRole:   p.access.readOnlyRole,
 			ReadOnlyRoles:  p.access.readOnlyRoles,

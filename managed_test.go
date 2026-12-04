@@ -378,3 +378,19 @@ func TestManagedReadOnlyConsumers(t *testing.T) {
 	_, err = storeDeploymentOf(managedServiceConfiguration(values), "test")
 	require.Error(t, err)
 }
+
+func TestManagedNamedLoginRequiresItsOwnCloudPrincipal(t *testing.T) {
+	values := completeManagedValues()
+	values[managedAuthModeKey] = "external-identity-named"
+	principal := "store-control@sample-data.iam.gserviceaccount.com"
+	values["named-principals"] = `{"control-plane":"` + principal + `"}`
+	deployment, err := storeDeploymentOf(managedServiceConfiguration(values), "blue")
+	require.NoError(t, err)
+	require.Equal(t, "store-control@sample-data.iam", deployment.NamedPrincipals["control-plane"])
+	require.NotContains(t, deployment.RuntimeLogins, deployment.NamedPrincipals["control-plane"])
+	for _, collision := range []string{testOwner, testRuntime} {
+		values["named-principals"] = `{"control-plane":"` + collision + `"}`
+		_, err := storeDeploymentOf(managedServiceConfiguration(values), "blue")
+		require.ErrorContains(t, err, "overlapping")
+	}
+}
