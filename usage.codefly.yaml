@@ -16,7 +16,9 @@ summary: >-
 rules:
   - id: PG-OPEN-001
     title: Open the database through the library, never a driver
-    severity: warn
+    # An error from 0.0.165: every module was moved onto the library under
+    # obin-ai/handbook#471, so a new direct driver open is a regression.
+    severity: error
     since: 0.0.153
     rationale: >-
       Opening a driver pool in a consumer duplicates connection lifecycle and
