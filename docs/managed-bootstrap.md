@@ -272,3 +272,18 @@ must be a runtime consumer, and the migration owner cannot be a consumer.
 For a reader that should see only selected tables, use a delegated reader
 role as described above and grant it the required SQL privileges in the
 store's migrations. Tenant policies still apply to those tables.
+
+### Dedicated managed logins
+
+A schema plan can declare named runtime logins alongside the ordinary reader
+and writer. Each entry in `access.named-logins` specifies a name, a database
+group and the application roles that migrations create. These declarations
+participate in the plan digest. The deployment binding's `named-principals`
+object maps each declared name to one existing database login. Bootstrap
+requires a distinct principal for every name and checks the logins before
+running migrations.
+
+Bootstrap reconciles the membership of each named group in the same transaction
+as the ordinary runtime grants. Changing a principal removes the previous
+principal from that group. Retiring a group entirely requires an explicit
+migration to revoke its grants before removing its declaration.

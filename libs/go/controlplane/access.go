@@ -80,6 +80,14 @@ func ReconcileRuntimeAccess(ctx context.Context, tx *sql.Tx, access RuntimeAcces
 	return reconcileRuntimeAccess(ctx, tx, access, true)
 }
 
+// ReconcileNamedExternalAccess binds the named group to its declared application roles and cloud login.
+func ReconcileNamedExternalAccess(ctx context.Context, tx *sql.Tx, access RuntimeAccess) error {
+	if access.AuthMode != AuthModeExternalIdentity || len(access.ReadWriteRoles) == 0 || len(access.ReadWritePrincipals) != 1 {
+		return errors.New("named external access requires delegated roles and one external principal")
+	}
+	return reconcileRuntimeAccess(ctx, tx, access, false)
+}
+
 // Additional password logins reconcile only their own privileges. The primary
 // pair has already qualified and reconciled the reader; repeating that half
 // would incorrectly treat a legacy reader login as the primary writer.
@@ -183,8 +191,10 @@ func reconcileRuntimeAccess(ctx context.Context, tx *sql.Tx, access RuntimeAcces
 		}
 	}
 	if access.AuthMode == AuthModeExternalIdentity {
-		if err := reconcileExternalPrincipals(ctx, tx, access.ReadOnlyRole, access.ReadOnlyPrincipals); err != nil {
-			return err
+		if includeReader {
+			if err := reconcileExternalPrincipals(ctx, tx, access.ReadOnlyRole, access.ReadOnlyPrincipals); err != nil {
+				return err
+			}
 		}
 		return reconcileExternalPrincipals(ctx, tx, access.ReadWriteRole, access.ReadWritePrincipals)
 	}

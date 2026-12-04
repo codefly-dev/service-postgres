@@ -35,11 +35,12 @@ var ledgerName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,62}$`)
 // both: a run that grants nobody access serves no runtime, so it is refused
 // before it connects rather than reconciled to an empty group.
 type Binding struct {
-	PlanSHA256          string   `json:"plan-sha256"`
-	PlanDigest          string   `json:"plan-digest"`
-	OwnerRole           string   `json:"owner-role"`
-	ReadOnlyPrincipals  []string `json:"read-only-principals"`
-	ReadWritePrincipals []string `json:"read-write-principals"`
+	NamedPrincipals     map[string]string `json:"named-principals,omitempty"`
+	PlanSHA256          string            `json:"plan-sha256"`
+	PlanDigest          string            `json:"plan-digest"`
+	OwnerRole           string            `json:"owner-role"`
+	ReadOnlyPrincipals  []string          `json:"read-only-principals"`
+	ReadWritePrincipals []string          `json:"read-write-principals"`
 }
 
 func ReadJSON(path string, target any) error {
@@ -208,6 +209,28 @@ func validateBinding(p schemaplan.Plan, b Binding, selfHosted bool) error {
 				return errors.New("role bindings must be distinct valid identifiers")
 			}
 			seen[r] = true
+		}
+	}
+	if selfHosted && len(b.NamedPrincipals) > 0 {
+		return errors.New("self-hosted bootstrap binds no named external principals")
+	}
+	if !selfHosted {
+		if len(p.Access.NamedLogins) != len(b.NamedPrincipals) {
+			return errors.New("named principal bindings must match the schema plan")
+		}
+		for _, login := range p.Access.NamedLogins {
+			principal := b.NamedPrincipals[login.Name]
+			if !identifier(principal) || !identifier(login.Group) || seen[principal] || seen[login.Group] || principal == login.Group || len(login.Roles) == 0 {
+				return errors.New("invalid named login binding")
+			}
+			seen[principal], seen[login.Group] = true, true
+		}
+		for _, login := range p.Access.NamedLogins {
+			for _, role := range login.Roles {
+				if !identifier(role) || seen[role] {
+					return errors.New("named login has an invalid or overlapping delegated role")
+				}
+			}
 		}
 	}
 	// Self-hosted access is the plan's own logins; external principals exist

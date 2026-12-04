@@ -82,13 +82,20 @@ type File struct {
 	Digest string `json:"digest"`
 }
 
+type NamedLogin struct {
+	Name  string   `json:"name"`
+	Group string   `json:"group"`
+	Roles []string `json:"roles"`
+}
+
 type Access struct {
-	ReaderGrants   string   `json:"reader-grants"`
-	ReadOnlyRole   string   `json:"read-only-role"`
-	ReadWriteRole  string   `json:"read-write-role"`
-	Schemas        []string `json:"schemas"`
-	ReadWriteRoles []string `json:"read-write-roles"`
-	ReadOnlyRoles  []string `json:"read-only-roles,omitempty"`
+	NamedLogins    []NamedLogin `json:"named-logins,omitempty"`
+	ReaderGrants   string       `json:"reader-grants"`
+	ReadOnlyRole   string       `json:"read-only-role"`
+	ReadWriteRole  string       `json:"read-write-role"`
+	Schemas        []string     `json:"schemas"`
+	ReadWriteRoles []string     `json:"read-write-roles"`
+	ReadOnlyRoles  []string     `json:"read-only-roles,omitempty"`
 }
 
 // ContentDigest is the plan's deterministic identity. The reader grants are
@@ -112,6 +119,10 @@ func (p Plan) ContentDigest() string {
 	if p.DelegatesReaders() {
 		write("read-only-roles", fmt.Sprint(len(p.Access.ReadOnlyRoles)))
 		write(p.Access.ReadOnlyRoles...)
+	}
+	for _, login := range p.Access.NamedLogins {
+		write("named-login", login.Name, login.Group, fmt.Sprint(len(login.Roles)))
+		write(login.Roles...)
 	}
 	for _, l := range p.Lineages {
 		write(l.Label, l.Ledger, l.Stage, l.Digest)

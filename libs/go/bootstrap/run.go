@@ -285,6 +285,15 @@ func Run(ctx context.Context, o Options) (result Result, err error) {
 	if e = controlplane.ReconcileRuntimeAccess(ctx, tx, a); e != nil {
 		return result, errors.New("runtime access reconciliation failed")
 	}
+	for _, login := range p.Access.NamedLogins {
+		named := a
+		named.ReadWriteRole = login.Group
+		named.ReadWriteRoles = login.Roles
+		named.ReadWritePrincipals = []string{o.Binding.NamedPrincipals[login.Name]}
+		if e = controlplane.ReconcileNamedExternalAccess(ctx, tx, named); e != nil {
+			return result, fmt.Errorf("named runtime access reconciliation: %w", e)
+		}
+	}
 	if e = tx.Commit(); e != nil {
 		return result, errors.New("runtime access commit failed; verify database state before retry")
 	}
@@ -303,7 +312,13 @@ func preflight(ctx context.Context, db querier, p schemaplan.Plan, b Binding, se
 	if selfHosted {
 		return nil
 	}
-	for _, group := range []string{p.Access.ReadOnlyRole, p.Access.ReadWriteRole} {
+	groups := []string{p.Access.ReadOnlyRole, p.Access.ReadWriteRole}
+	var named []string
+	for _, login := range p.Access.NamedLogins {
+		groups = append(groups, login.Group)
+		named = append(named, b.NamedPrincipals[login.Name])
+	}
+	for _, group := range groups {
 		var login bool
 		e := db.QueryRowContext(ctx, "SELECT (rolcanlogin OR rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls) FROM pg_roles WHERE rolname=$1", group).Scan(&login)
 		if e != nil && !errors.Is(e, sql.ErrNoRows) {
@@ -313,7 +328,7 @@ func preflight(ctx context.Context, db querier, p schemaplan.Plan, b Binding, se
 			return errors.New("managed group binding names a login or elevated role")
 		}
 	}
-	for _, principals := range [][]string{b.ReadOnlyPrincipals, b.ReadWritePrincipals} {
+	for _, principals := range [][]string{b.ReadOnlyPrincipals, b.ReadWritePrincipals, named} {
 		for _, principal := range principals {
 			var login bool
 			if e := db.QueryRowContext(ctx, "SELECT rolcanlogin FROM pg_roles WHERE rolname=$1", principal).Scan(&login); e != nil || !login {
