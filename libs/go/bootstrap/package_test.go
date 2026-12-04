@@ -242,3 +242,23 @@ func TestManagedOwnerIgnoresAmbientCredentialsAndServices(t *testing.T) {
 		t.Fatal("ambient configuration crossed the managed owner boundary")
 	}
 }
+
+func TestNamedBindingRequiresDedicatedPrincipalAndAttestedRoles(t *testing.T) {
+	_, plan, binding := packageFixture(t, "")
+	plan.Access.NamedLogins = []schemaplan.NamedLogin{{Name: "maintenance", Group: "maintenance_group", Roles: []string{"worker_role"}}}
+	original := plan.ContentDigest()
+	plan.Access.NamedLogins[0].Roles[0] = "another_worker_role"
+	if original == plan.ContentDigest() {
+		t.Fatal("named role change did not change digest")
+	}
+	for _, principal := range []string{"", binding.OwnerRole, binding.ReadWritePrincipals[0], plan.Access.ReadOnlyRole, "maintenance_group", "another_worker_role"} {
+		binding.NamedPrincipals = map[string]string{"maintenance": principal}
+		if validateBinding(plan, binding, false) == nil {
+			t.Fatalf("accepted principal %q", principal)
+		}
+	}
+	binding.NamedPrincipals = map[string]string{"maintenance": "external_maintenance"}
+	if err := validateBinding(plan, binding, false); err != nil {
+		t.Fatal(err)
+	}
+}

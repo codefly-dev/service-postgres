@@ -261,10 +261,13 @@ func TestManagedBootstrapDelegatedReaderPlan(t *testing.T) {
 	statement(t, admin, "CREATE ROLE delegated_owner LOGIN CREATEROLE NOSUPERUSER NOBYPASSRLS")
 	statement(t, admin, "CREATE ROLE delegated_reader LOGIN INHERIT")
 	statement(t, admin, "CREATE ROLE delegated_writer LOGIN INHERIT")
+	statement(t, admin, "CREATE ROLE delegated_control LOGIN")
+	statement(t, admin, "CREATE ROLE replacement_control LOGIN")
 	statement(t, admin, "CREATE DATABASE delegated_proof OWNER delegated_owner")
 	statement(t, fixtureDB(t, "delegated_proof", "postgres"), "ALTER SCHEMA public OWNER TO delegated_owner")
 	owner := fixtureDB(t, "delegated_proof", "delegated_owner")
 	dir, p, b := packageFixture(t, `
+ CREATE ROLE delegated_worker NOLOGIN;
  CREATE ROLE delegated_app_reader NOLOGIN;
  CREATE TABLE receipts(value text);
  INSERT INTO receipts VALUES ('once');
@@ -275,6 +278,8 @@ func TestManagedBootstrapDelegatedReaderPlan(t *testing.T) {
 	p.Database = "delegated_proof"
 	p.Access.ReadOnlyRole, p.Access.ReadWriteRole = "delegated_ro", "delegated_rw"
 	p.Access.ReadOnlyRoles = []string{"delegated_app_reader"}
+	p.Access.NamedLogins = []schemaplan.NamedLogin{{Name: "control-plane", Group: "delegated_control_group", Roles: []string{"delegated_worker"}}}
+	b.NamedPrincipals = map[string]string{"control-plane": "delegated_control"}
 	b.OwnerRole = "delegated_owner"
 	b.ReadOnlyPrincipals, b.ReadWritePrincipals = []string{"delegated_reader"}, []string{"delegated_writer"}
 	writePlan(t, dir, p, &b)
@@ -296,6 +301,10 @@ func TestManagedBootstrapDelegatedReaderPlan(t *testing.T) {
 	if value(t, owner, "SELECT has_table_privilege('delegated_ro','receipts','SELECT')::text") != "false" {
 		t.Fatal("v2 restored blanket reader authority")
 	}
+	if value(t, owner, "SELECT (pg_has_role('delegated_control','delegated_worker','MEMBER') AND NOT pg_has_role('delegated_writer','delegated_worker','MEMBER') AND NOT pg_has_role('delegated_control','delegated_rw','MEMBER'))::text") != "true" {
+		t.Fatal("named and ordinary writer are not isolated")
+	}
+	b.NamedPrincipals["control-plane"] = "replacement_control"
 	oldDigest := b.PlanDigest
 	p.Access.ReadOnlyRoles = nil
 	writePlan(t, dir, p, &b)
@@ -305,6 +314,9 @@ func TestManagedBootstrapDelegatedReaderPlan(t *testing.T) {
 	o.Binding = b
 	if result, err := Run(context.Background(), o); err != nil || !result.AccessCommitted {
 		t.Fatalf("v2 removal: %+v %v", result, err)
+	}
+	if value(t, owner, "SELECT (pg_has_role('replacement_control','delegated_worker','MEMBER') AND NOT pg_has_role('delegated_control','delegated_worker','MEMBER'))::text") != "true" {
+		t.Fatal("replaced principal retained authority")
 	}
 	if value(t, owner, "SELECT pg_has_role('delegated_reader','delegated_app_reader','MEMBER')::text") != "false" {
 		t.Fatal("reader removal was not reconciled")
