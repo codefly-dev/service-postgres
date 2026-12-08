@@ -75,7 +75,7 @@ jobs:
     needs: image
     permissions:
       contents: read
-    uses: codefly-dev/core/.github/workflows/go-service-release.yml@4ff6eace143a6b1b114232da2b2a5b864c7525c8 # core v0.19.38
+    uses: codefly-dev/core/.github/workflows/go-service-release.yml@c35f99d2e2e07a94eb67d2f46fb6780c51724178 # core v0.20.3
     with:
       # The bootstrap-image tests build linux/arm64 and refuse to run without
       # emulation registered ("CI must register emulation"). ci.yml gets it from
