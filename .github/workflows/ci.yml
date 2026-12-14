@@ -26,7 +26,7 @@ jobs:
     needs: image
     permissions:
       contents: read
-    uses: codefly-dev/core/.github/workflows/go-service-ci.yml@18555ee1d782b6b37957d16c0a9195f7cd6f44ed
+    uses: codefly-dev/core/.github/workflows/go-service-ci.yml@ee220ddc41be2844703084aeab4434f72dbc4c39
     with:
       # The shared workflow's test job runs the whole suite on its own runner,
       # and the bootstrap image build test verifies linux/arm64 there too. It
