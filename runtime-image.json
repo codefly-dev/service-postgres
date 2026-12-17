@@ -1,7 +1,7 @@
 {
   "name": "ghcr.io/codefly-dev/service-postgres",
   "tag": "postgres-17.12-pgvector-0.8.5-alpine3.25",
-  "digest": "sha256:02e2ea182d4814c6904e9d92cc65fadba158b4327279b28fe28bf047298af3cb",
+  "digest": "sha256:01eccf5b61e0ceb994413a9cfdbadf643916b8d323dfb64f6f855b1563265be4",
   "platforms": [
     "linux/amd64",
     "linux/arm64"
