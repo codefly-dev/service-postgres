@@ -12,7 +12,7 @@ import (
 func TestParseRuntimeImageLock(t *testing.T) {
 	got, err := parseRuntimeImageLock([]byte(`{
 		"name": "ghcr.io/codefly-dev/service-postgres",
-		"tag": "postgres-17.10-pgvector-0.8.5-alpine3.24",
+		"tag": "postgres-17.12-pgvector-0.8.5-alpine3.25",
 		"digest": "sha256:a5bb05518fd2f054884282f389577028c6304337bcf9d65363810ef1ad9e8c6c",
 		"platforms": ["linux/amd64", "linux/arm64"]
 	}`))
@@ -21,14 +21,14 @@ func TestParseRuntimeImageLock(t *testing.T) {
 		"ghcr.io/codefly-dev/service-postgres@sha256:a5bb05518fd2f054884282f389577028c6304337bcf9d65363810ef1ad9e8c6c",
 		got.FullName(),
 	)
-	require.Equal(t, "postgres-17.10-pgvector-0.8.5-alpine3.24", got.Tag)
+	require.Equal(t, "postgres-17.12-pgvector-0.8.5-alpine3.25", got.Tag)
 	require.Equal(t, []string{"linux/amd64", "linux/arm64"}, got.Platforms)
 }
 
 func TestParseRuntimeImageLockRejectsIncompleteReference(t *testing.T) {
 	_, err := parseRuntimeImageLock([]byte(`{
 		"name": "ghcr.io/codefly-dev/service-postgres",
-		"tag": "postgres-17.10-pgvector-0.8.5-alpine3.24"
+		"tag": "postgres-17.12-pgvector-0.8.5-alpine3.25"
 	}`))
 	require.EqualError(t, err, "runtime image digest is required")
 }
@@ -48,7 +48,7 @@ func TestParseRuntimeImageLockRejectsUnknownPlatforms(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			_, err := parseRuntimeImageLock([]byte(`{
 				"name": "ghcr.io/codefly-dev/service-postgres",
-				"tag": "postgres-17.10-pgvector-0.8.5-alpine3.24",
+				"tag": "postgres-17.12-pgvector-0.8.5-alpine3.25",
 				"digest": "sha256:a5bb05518fd2f054884282f389577028c6304337bcf9d65363810ef1ad9e8c6c",
 				"platforms": ` + test.platforms + `
 			}`))

@@ -14,7 +14,7 @@ const (
 	taggedImage  = "ghcr.io/codefly-dev/service-postgres@sha256:d8847e56"
 	taggedDigest = "sha256:d8847e56"
 	staleDigest  = "sha256:5731ed01"
-	taggedTag    = "ghcr.io/codefly-dev/service-postgres:postgres-17.10-pgvector-0.8.5-alpine3.24"
+	taggedTag    = "ghcr.io/codefly-dev/service-postgres:postgres-17.12-pgvector-0.8.5-alpine3.25"
 	releaseTag   = "ghcr.io/codefly-dev/service-postgres:v0.0.130"
 )
 
