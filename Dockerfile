@@ -38,9 +38,9 @@ RUN rm /usr/local/bin/gosu
 # the newest -rN of a package, so a pin here stops resolving the day upstream
 # revises it (OpenSSL 3.5.9-r0 -> r1 did on 2026-11-23, r1 -> r2 and then 3.5.10-r0, both on 2026-12-01); move the pin and relock.
 RUN apk add --no-cache --upgrade \
-    busybox=1.37.0-r32 \
-    busybox-binsh=1.37.0-r32 \
-    krb5-libs=1.22.3-r0 \
+    busybox=1.37.0-r35 \
+    busybox-binsh=1.37.0-r35 \
+    krb5-libs=1.22.4-r0 \
     libcrypto3=3.5.10-r0 \
     libssl3=3.5.10-r0 \
     libuuid=2.42.3-r1 \
@@ -48,9 +48,9 @@ RUN apk add --no-cache --upgrade \
     libxslt=1.1.43-r4 \
     musl=1.2.6-r3 \
     musl-utils=1.2.6-r3 \
-    ssl_client=1.37.0-r32 \
+    ssl_client=1.37.0-r35 \
     su-exec=0.3-r0 \
-    xz-libs=5.8.4-r0 \
+    xz-libs=5.8.5-r0 \
     zlib=1.4-r0 && \
     ln -s /sbin/su-exec /usr/local/bin/gosu && \
     rm /var/log/apk.log
