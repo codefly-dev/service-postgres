@@ -26,12 +26,38 @@ RUN rm /usr/local/bin/gosu
 # --upgrade also upgrades each named package's dependencies, so every package
 # this transaction changes is named at its exact version. An unnamed one floats
 # with the Alpine index: musl did on 2026-10-26 and moved the image digest.
-# Both architectures must resolve the same pins. Alpine 3.24 still served
-# BusyBox r32 on arm64 when amd64 had r35. The pinned 3.25 base carries
-# the updated BusyBox and Kerberos packages on both architectures.
+# Install the entrypoint utilities before replacing /bin/sh: the shell
+# registration hook needs add-shell from the base during installation.
 RUN apk add --no-cache --upgrade \
-    busybox=1.38.0-r9 \
-    busybox-binsh=1.38.0-r9 \
+    acl-libs=2.3.2-r1 \
+    coreutils-env=9.11-r3 \
+    coreutils-fmt=9.11-r3 \
+    coreutils-sha512sum=9.11-r3 \
+    coreutils=9.11-r3 \
+    findutils=4.11.0-r2 \
+    gawk=5.3.2-r2 \
+    grep=3.12-r0 \
+    gzip=1.15-r0 \
+    less=710-r0 \
+    libattr=2.5.2-r2 \
+    libblkid=2.42.4-r3 \
+    libeconf=0.8.8-r0 \
+    libfdisk=2.42.4-r3 \
+    libgcc=15.2.0-r9 \
+    libmount=2.42.4-r3 \
+    libncursesw=6.6_p20261114-r0 \
+    libsmartcols=2.42.4-r3 \
+    libstdc++=15.2.0-r9 \
+    ncurses-terminfo-base=6.6_p20261114-r0 \
+    oils-for-unix=0.37.0-r0 \
+    pcre2=10.49-r0 \
+    readline=8.3.3-r1 \
+    sed=4.10-r0 \
+    setarch=2.42.4-r3 \
+    skalibs-libs=2.16.0.0-r0 \
+    util-linux-misc=2.42.4-r3 \
+    utmps-libs=0.1.3.4-r1 \
+    xz=5.8.5-r0 \
     krb5-libs=1.22.4-r0 \
     libcrypto3=3.5.10-r0 \
     libssl3=3.5.10-r0 \
@@ -40,11 +66,12 @@ RUN apk add --no-cache --upgrade \
     libxslt=1.1.43-r4 \
     musl=1.2.6-r7 \
     musl-utils=1.2.6-r7 \
-    ssl_client=1.38.0-r9 \
     su-exec=0.3-r0 \
     xz-libs=5.8.5-r0 \
     zlib=1.4-r0 && \
     ln -s /sbin/su-exec /usr/local/bin/gosu && \
+    apk add --no-cache oils-for-unix-binsh=0.37.0-r0 '!busybox' '!busybox-binsh' '!ssl_client' && \
+    test ! -e /bin/busybox && \
     rm /var/log/apk.log
 COPY --from=pgvector-builder /tmp/pgvector-install/ /
 
